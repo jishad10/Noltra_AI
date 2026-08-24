@@ -1,0 +1,133 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Protocol
+
+from .config import settings
+
+
+@dataclass
+class LLMToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass
+class LLMTurn:
+    content: str | None
+    tool_calls: list[LLMToolCall] = field(default_factory=list)
+
+
+class LLMClient(Protocol):
+    async def complete(
+        self,
+        *,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        force_tool: str | None = None,
+    ) -> LLMTurn: ...
+
+
+class OpenAIChatClient:
+    """Thin wrapper around the OpenAI Chat Completions API using native tool calling."""
+
+    def __init__(self, model: str | None = None) -> None:
+        self._model = model or settings.openai_model
+        self._client = None
+
+    def _get_client(self):
+        if self._client is None:
+            if not settings.llm_configured:
+                raise RuntimeError(
+                    "OPENAI_API_KEY is not configured. Set it in .env to enable live agent runs."
+                )
+            from openai import AsyncOpenAI
+
+            self._client = AsyncOpenAI(api_key=settings.openai_api_key)
+        return self._client
+
+    async def complete(
+        self,
+        *,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        force_tool: str | None = None,
+    ) -> LLMTurn:
+        client = self._get_client()
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": [{"role": "system", "content": system}, *messages],
+        }
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = (
+                {"type": "function", "function": {"name": force_tool}} if force_tool else "auto"
+            )
+        response = await client.chat.completions.create(**kwargs)
+        message = response.choices[0].message
+        calls = [
+            LLMToolCall(id=tc.id, name=tc.function.name, arguments=json.loads(tc.function.arguments or "{}"))
+            for tc in (message.tool_calls or [])
+        ]
+        return LLMTurn(content=message.content, tool_calls=calls)
+
+
+class TerminateLoop(Exception):
+    """Raised by an execute_tool callback to end the loop immediately with a final answer."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.text = text
+
+
+ExecuteTool = Callable[[str, dict[str, Any]], Awaitable[tuple[str, Any]]]
+
+
+async def run_tool_use_loop(
+    client: LLMClient,
+    system: str,
+    user_message: str,
+    tool_specs: list[dict[str, Any]],
+    execute_tool: ExecuteTool,
+    max_iterations: int = 6,
+) -> tuple[str, list[Any]]:
+    """Standard Claude/OpenAI-style tool-use loop: call model, execute requested tools,
+    feed results back, repeat until the model returns a final text answer or the
+    max-tool-calls safety cap is hit. Shared by every agent and the orchestrator.
+    """
+    messages: list[dict[str, Any]] = [{"role": "user", "content": user_message}]
+    raw_results: list[Any] = []
+
+    for _ in range(max_iterations):
+        turn = await client.complete(system=system, messages=messages, tools=tool_specs)
+        if not turn.tool_calls:
+            return turn.content or "", raw_results
+
+        messages.append(
+            {
+                "role": "assistant",
+                "content": turn.content,
+                "tool_calls": [
+                    {
+                        "id": c.id,
+                        "type": "function",
+                        "function": {"name": c.name, "arguments": json.dumps(c.arguments)},
+                    }
+                    for c in turn.tool_calls
+                ],
+            }
+        )
+
+        outcomes = await asyncio.gather(*(execute_tool(c.name, c.arguments) for c in turn.tool_calls))
+
+        for call, (content_str, raw) in zip(turn.tool_calls, outcomes):
+            raw_results.append(raw)
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": content_str})
+
+    final = await client.complete(system=system, messages=messages, tools=[])
+    return final.content or "Reached the maximum number of actions for this task.", raw_results

@@ -1,0 +1,563 @@
+# Noltra AI Agent API Reference
+
+Base URL (local dev): `http://localhost:8000`
+Interactive docs (auto-generated from this same code): `http://localhost:8000/docs`
+
+All request/response bodies are JSON. There is no auth layer in this
+module by design - the doc scopes auth/org management to the surrounding
+app (see `NOLTRA_AI_AGENT_INSTRUCTIONS.md` §13). Every request carries an
+`organization_id` for multi-tenant isolation instead.
+
+## Endpoint index
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/health` | Service health check |
+| POST | `/api/v1/chat` | Talk to the AI Chief of Staff (main entry point) |
+| GET | `/api/v1/agents` | List specialized agents |
+| POST | `/api/v1/agents/{agent_name}/run` | Run one agent directly (bypasses the orchestrator) |
+| GET | `/api/v1/tools` | List every registered tool |
+| GET | `/api/v1/tools/agent/{agent_name}` | List tools scoped to one agent |
+| GET | `/api/v1/memory/{organization_id}/context` | Get relevant business context for a query |
+| GET | `/api/v1/memory/{organization_id}/conversations` | List recent conversation turns |
+| GET | `/api/v1/memory/{organization_id}/facts` | List stored entity facts |
+| POST | `/api/v1/memory/{organization_id}/facts` | Upsert an entity fact |
+| GET | `/api/v1/memory/{organization_id}/tool-calls` | Audit log of tool calls |
+| GET | `/api/v1/briefing/{organization_id}` | Generate the daily executive briefing |
+
+---
+
+## GET `/health`
+
+Service health check, including whether the LLM provider is configured.
+
+**Response `200`**
+
+| Field | Type | Description |
+|---|---|---|
+| `status` | `"ok"` | Always `"ok"` if the process is up |
+| `llm_provider` | string | Currently `"openai"` |
+| `llm_model` | string | Model name in use (`OPENAI_MODEL`, default `gpt-4o`) |
+| `llm_configured` | boolean | Whether `OPENAI_API_KEY` is set |
+
+```json
+{
+  "status": "ok",
+  "llm_provider": "openai",
+  "llm_model": "gpt-4o",
+  "llm_configured": true
+}
+```
+
+---
+
+## POST `/api/v1/chat`
+
+The single entry point for the AI agent layer (build instructions §5).
+Send it typed text or a transcribed voice note; the orchestrator
+classifies intent, delegates to one or more specialized agents, and
+returns one plain-language summary - never raw tool output.
+
+### Request body
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `organization_id` | string | yes | Tenant/organization id |
+| `user_id` | string | yes | Id of the user sending the message |
+| `message` | string | yes | Typed message or transcribed voice note text |
+| `confirmed_tool_calls` | string[] | no | Tool names the user has explicitly confirmed in this turn (see **Confirmation flow** below). Default `[]` |
+
+```json
+{
+  "organization_id": "org-123",
+  "user_id": "user-1",
+  "message": "I just closed the deal with Acme Corp for $12,000, set up their onboarding, and send them a welcome email",
+  "confirmed_tool_calls": []
+}
+```
+
+### Response `200`
+
+| Field | Type | Description |
+|---|---|---|
+| `request_id` | string | Id for this turn (also stamped on every tool call log) |
+| `summary` | string | The Chief of Staff's plain-language report back to the user |
+| `agent_results` | `AgentResult[]` | One entry per agent that was delegated to (empty if the orchestrator only asked a clarifying question) |
+| `pending_confirmations` | `PendingConfirmation[]` | Actions that were **not** taken because they need explicit confirmation |
+| `clarifying_question` | string \| null | Set (and `agent_results` empty) if the orchestrator needs more info before acting |
+
+**`AgentResult`**
+
+| Field | Type | Description |
+|---|---|---|
+| `agent_name` | string | Which specialized agent ran (see [Agents](#get-apiv1agents)) |
+| `summary` | string | That agent's own plain-language summary of what it did |
+| `tool_calls` | `ToolCallLog[]` | Every tool call this agent made (see below) |
+| `data` | any[] | Raw result payload returned by each tool call, in order |
+| `pending_confirmations` | `PendingConfirmation[]` | This agent's own pending confirmations (also rolled up to the top-level list) |
+
+**`ToolCallLog`**
+
+| Field | Type | Description |
+|---|---|---|
+| `tool_name` | string | e.g. `"tasks.create_task"` |
+| `organization_id` | string | |
+| `agent_name` | string | Which agent invoked it |
+| `request_id` | string | |
+| `input` | object | Arguments the LLM passed (pre-validation) |
+| `success` | boolean | |
+| `duration_ms` | number | |
+| `timestamp` | string (ISO 8601) | |
+
+**`PendingConfirmation`**
+
+| Field | Type | Description |
+|---|---|---|
+| `tool_name` | string | e.g. `"email.send_message"` |
+| `agent_name` | string | Which agent wanted to call it |
+| `args` | object | The arguments it wanted to call it with |
+| `message` | string | Human-readable confirmation prompt to show the user |
+
+### Example response (multi-agent fan-out)
+
+```json
+{
+  "request_id": "c4971dd8-95fe-4dc6-afff-a27f0b71c613",
+  "summary": "Recorded the closed deal with Acme Corp ($12,000), created an onboarding task for the ops team, and drafted a welcome email for your review.",
+  "agent_results": [
+    {
+      "agent_name": "sales_agent",
+      "summary": "Recorded the closed deal with Acme Corp worth $12,000 at the 'won' stage.",
+      "tool_calls": [
+        {
+          "tool_name": "crm.create_deal",
+          "organization_id": "org-123",
+          "agent_name": "sales_agent",
+          "request_id": "c4971dd8-95fe-4dc6-afff-a27f0b71c613",
+          "input": { "name": "Acme Corp", "value": 12000, "stage": "won" },
+          "success": true,
+          "duration_ms": 0.05,
+          "timestamp": "2026-08-20T04:21:35.247079+00:00"
+        }
+      ],
+      "data": [{ "name": "Acme Corp", "value": 12000.0, "stage": "won", "id": "deal-2", "organization_id": "org-123" }],
+      "pending_confirmations": []
+    },
+    {
+      "agent_name": "operations_agent",
+      "summary": "Created an onboarding task for Acme Corp.",
+      "tool_calls": [
+        {
+          "tool_name": "tasks.create_task",
+          "organization_id": "org-123",
+          "agent_name": "operations_agent",
+          "request_id": "c4971dd8-95fe-4dc6-afff-a27f0b71c613",
+          "input": { "title": "Onboarding: Acme Corp", "description": "Set up account, configure access." },
+          "success": true,
+          "duration_ms": 0.02,
+          "timestamp": "2026-08-20T04:21:35.495008+00:00"
+        }
+      ],
+      "data": [{ "title": "Onboarding: Acme Corp", "id": "task-3", "status": "open", "organization_id": "org-123" }],
+      "pending_confirmations": []
+    }
+  ],
+  "pending_confirmations": [],
+  "clarifying_question": null
+}
+```
+
+### Confirmation flow
+
+Tools marked `requiresConfirmation` (currently `email.send_message`) never
+execute on the first pass. Instead they show up in `pending_confirmations`:
+
+```json
+{
+  "request_id": "req-9",
+  "summary": "I've drafted the welcome email for Acme Corp but need your go-ahead before sending it.",
+  "agent_results": [
+    {
+      "agent_name": "sales_agent",
+      "summary": "Drafted the email; confirmation required before sending.",
+      "tool_calls": [],
+      "data": [],
+      "pending_confirmations": [
+        {
+          "tool_name": "email.send_message",
+          "agent_name": "sales_agent",
+          "args": { "recipient": "hello@acme.com", "subject": "Welcome to the team!", "body": "..." },
+          "message": "Please confirm before I do this: Send an email to a customer or contact. Externally visible - requires explicit user confirmation."
+        }
+      ]
+    }
+  ],
+  "pending_confirmations": [ /* same entry, rolled up */ ],
+  "clarifying_question": null
+}
+```
+
+To proceed, resend the **same** (or a "go ahead") message with the tool
+name included in `confirmed_tool_calls`:
+
+```json
+{
+  "organization_id": "org-123",
+  "user_id": "user-1",
+  "message": "Yes, send it",
+  "confirmed_tool_calls": ["email.send_message"]
+}
+```
+
+### Clarifying questions
+
+If the message is ambiguous in a way that would change the outcome, the
+orchestrator asks instead of guessing - `agent_results` stays empty and
+`clarifying_question` is set (it's also echoed into `summary`):
+
+```json
+{
+  "request_id": "req-10",
+  "summary": "Which customer's deal do you mean - Acme Corp or Beta LLC?",
+  "agent_results": [],
+  "pending_confirmations": [],
+  "clarifying_question": "Which customer's deal do you mean - Acme Corp or Beta LLC?"
+}
+```
+
+### Errors
+
+| Status | When |
+|---|---|
+| `503` | `OPENAI_API_KEY` is not configured |
+| `422` | Request body fails validation (e.g. missing `message`) |
+
+---
+
+## GET `/api/v1/agents`
+
+List every specialized agent and its routing description (build
+instructions §6).
+
+**Response `200`** - `AgentInfo[]`
+
+| Field | Type | Description |
+|---|---|---|
+| `name` | string | One of `sales_agent`, `operations_agent`, `support_agent`, `marketing_agent`, `strategy_agent`, `design_agent` |
+| `responsibility` | string | One-line routing description (kept in sync with the orchestrator prompt) |
+| `tool_categories` | string[] | Tool categories this agent can use |
+| `read_only_only` | boolean | `true` only for `strategy_agent` - it is technically restricted to read-only tools |
+| `max_tool_calls_per_run` | number | Safety cap on tool calls per run |
+
+```json
+[
+  {
+    "name": "sales_agent",
+    "responsibility": "leads, opportunities, pipeline, proposal follow-ups, customer/deal-related follow-through",
+    "tool_categories": ["crm", "tasks", "reminders", "email"],
+    "read_only_only": false,
+    "max_tool_calls_per_run": 6
+  },
+  {
+    "name": "strategy_agent",
+    "responsibility": "executive-level insight: business performance, priorities, opportunity analysis. Read-only; used for briefings and \"how are we doing\" questions, not for taking action",
+    "tool_categories": ["crm", "tasks", "support"],
+    "read_only_only": true,
+    "max_tool_calls_per_run": 6
+  }
+]
+```
+
+---
+
+## POST `/api/v1/agents/{agent_name}/run`
+
+Runs **one** specialized agent directly with a task description you
+provide, bypassing the orchestrator's routing. Intended for
+debugging/testing a single agent in isolation - normal traffic should go
+through `POST /api/v1/chat` so the Chief of Staff can route it and produce
+a unified summary.
+
+### Path parameters
+
+| Name | Description |
+|---|---|
+| `agent_name` | One of the names from `GET /api/v1/agents` |
+
+### Request body
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `organization_id` | string | yes | |
+| `user_id` | string | yes | |
+| `task` | string | yes | Self-contained task description - the agent will not see any other context |
+| `confirmed_tool_calls` | string[] | no | Same semantics as in `/chat` |
+
+```json
+{
+  "organization_id": "org-123",
+  "user_id": "user-1",
+  "task": "Create a support ticket: customer cannot log in, priority high",
+  "confirmed_tool_calls": []
+}
+```
+
+### Response `200` - `AgentResult`
+
+Same shape as one entry of `chat`'s `agent_results` (see above).
+
+```json
+{
+  "agent_name": "support_agent",
+  "summary": "Created a high-priority support ticket for the login issue.",
+  "tool_calls": [
+    {
+      "tool_name": "support.create_ticket",
+      "organization_id": "org-123",
+      "agent_name": "support_agent",
+      "request_id": "8f2a...",
+      "input": { "subject": "Cannot log in", "description": "Customer reports being unable to log in.", "priority": "high" },
+      "success": true,
+      "duration_ms": 0.04,
+      "timestamp": "2026-08-20T05:00:00Z"
+    }
+  ],
+  "data": [{ "id": "ticket-1", "status": "open", "priority": "high", "organization_id": "org-123" }],
+  "pending_confirmations": []
+}
+```
+
+### Errors
+
+| Status | When |
+|---|---|
+| `404` | `agent_name` isn't a known agent |
+| `503` | `OPENAI_API_KEY` is not configured |
+
+---
+
+## GET `/api/v1/tools`
+
+Lists the full tool registry - every API/integration any agent can call
+(build instructions §4), with its JSON Schema.
+
+**Response `200`** - `ToolInfo[]`
+
+| Field | Type | Description |
+|---|---|---|
+| `name` | string | Dotted name, e.g. `"crm.create_deal"` |
+| `description` | string | Shown to the LLM |
+| `category` | string | `crm`, `tasks`, `calendar`, `reminders`, `support`, or `email` |
+| `requires_confirmation` | boolean | If `true`, never auto-executes (see [Confirmation flow](#confirmation-flow)) |
+| `read_only` | boolean | If `true`, safe for `strategy_agent` |
+| `input_schema` | object | JSON Schema for the tool's arguments |
+
+```json
+[
+  {
+    "name": "email.send_message",
+    "description": "Send an email to a customer or contact. Externally visible - requires explicit user confirmation.",
+    "category": "email",
+    "requires_confirmation": true,
+    "read_only": false,
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "recipient": { "type": "string", "description": "Recipient name or email address" },
+        "subject": { "type": "string", "description": "Email subject line" },
+        "body": { "type": "string", "description": "Email body" }
+      },
+      "required": ["recipient", "subject", "body"],
+      "additionalProperties": false
+    }
+  }
+]
+```
+
+### Full tool list
+
+| Tool | Category | Confirmation? | Read-only? |
+|---|---|---|---|
+| `crm.create_contact` | crm | | |
+| `crm.update_contact` | crm | | |
+| `crm.log_interaction` | crm | | |
+| `crm.create_deal` | crm | | |
+| `crm.update_deal_stage` | crm | | |
+| `crm.list_deals` | crm | | yes |
+| `crm.list_contacts` | crm | | yes |
+| `tasks.create_task` | tasks | | |
+| `tasks.assign_task` | tasks | | |
+| `tasks.complete_task` | tasks | | |
+| `tasks.list_open_tasks` | tasks | | yes |
+| `calendar.create_event` | calendar | | |
+| `calendar.find_availability` | calendar | | yes |
+| `reminders.schedule_reminder` | reminders | | |
+| `support.create_ticket` | support | | |
+| `support.update_ticket_status` | support | | |
+| `support.list_tickets` | support | | yes |
+| `email.draft_message` | email | | |
+| `email.send_message` | email | **yes** | |
+
+---
+
+## GET `/api/v1/tools/agent/{agent_name}`
+
+Same shape as `GET /api/v1/tools`, filtered to the least-privilege subset
+one agent actually has access to (for `strategy_agent`, this is further
+filtered to only its read-only tools).
+
+```
+GET /api/v1/tools/agent/strategy_agent
+```
+
+```json
+[
+  { "name": "crm.list_deals", "category": "crm", "read_only": true, "requires_confirmation": false, "...": "..." },
+  { "name": "crm.list_contacts", "category": "crm", "read_only": true, "requires_confirmation": false, "...": "..." },
+  { "name": "tasks.list_open_tasks", "category": "tasks", "read_only": true, "requires_confirmation": false, "...": "..." },
+  { "name": "support.list_tickets", "category": "support", "read_only": true, "requires_confirmation": false, "...": "..." }
+]
+```
+
+**Errors:** `404` if `agent_name` is unknown.
+
+---
+
+## GET `/api/v1/memory/{organization_id}/context`
+
+The same context-retrieval call the orchestrator makes before every LLM
+turn (build instructions §7).
+
+**Query params:** `query` (string, optional) - text to retrieve relevant context for.
+
+```
+GET /api/v1/memory/org-123/context?query=Acme%20Corp
+```
+
+```json
+{ "organization_id": "org-123", "context": "Business facts: prefers email over calls\nRecent: Recorded the closed deal with Acme Corp ($12,000)..." }
+```
+
+---
+
+## GET `/api/v1/memory/{organization_id}/conversations`
+
+**Query params:** `limit` (int, default `20`, 1-200)
+
+**Response `200`** - `ConversationTurnOut[]`, most recent first.
+
+```json
+[
+  { "input": "I just closed the deal with Acme Corp...", "summary": "Recorded the closed deal...", "timestamp": "2026-08-20T04:21:35Z", "agents": ["sales_agent", "operations_agent"] }
+]
+```
+
+---
+
+## GET `/api/v1/memory/{organization_id}/facts`
+
+**Response `200`** - `EntityFactOut[]`
+
+```json
+[{ "type": "contact", "id": "contact-1", "fact": "prefers email over calls", "timestamp": "2026-08-20T04:00:00Z" }]
+```
+
+## POST `/api/v1/memory/{organization_id}/facts`
+
+Store a durable fact about a customer/deal/contact so future agent runs
+can recall it.
+
+### Request body
+
+| Field | Type | Required |
+|---|---|---|
+| `entity_type` | `"customer"` \| `"deal"` \| `"contact"` | yes |
+| `entity_id` | string | yes |
+| `fact` | string | yes |
+
+```json
+{ "entity_type": "contact", "entity_id": "contact-1", "fact": "prefers email over calls" }
+```
+
+**Response `200`** - the stored `EntityFactOut`.
+
+---
+
+## GET `/api/v1/memory/{organization_id}/tool-calls`
+
+Full observability trail for every tool invocation - the data source for
+ROI/automation metrics (build instructions §9).
+
+**Query params:** `limit` (int, default `100`, 1-1000)
+
+**Response `200`** - `ToolCallLogOut[]`, most recent first (same shape as
+`ToolCallLog` above).
+
+---
+
+## GET `/api/v1/briefing/{organization_id}`
+
+Generates the daily executive briefing (build instructions §8) by running
+the **strategy_agent** in read-only briefing mode over recent activity.
+In production, a scheduled job would call this once per organization each
+morning.
+
+**Query params:** `hours` (int, default `24`, 1-720) - lookback window.
+
+**Response `200`** - `DailyBriefingOut`
+
+| Field | Type | Description |
+|---|---|---|
+| `organization_id` | string | |
+| `date` | string (ISO date) | |
+| `summary` | string | One or two sentence executive summary |
+| `highlights` | `{category, text}[]` | What happened |
+| `recommendations` | `{text, related_entity?}[]` | 2-4 concrete next actions |
+| `metrics` | `{label, value}[]` | Agent runs, tool calls, open tasks, open tickets, active deals |
+
+```json
+{
+  "organization_id": "org-123",
+  "date": "2026-08-20",
+  "summary": "In the last 24 hours, a deal with Acme Corp was closed and an onboarding task was created. One open task and no unresolved tickets remain.",
+  "highlights": [
+    { "category": "Sales", "text": "Closed a deal with Acme Corp worth $12,000." },
+    { "category": "Operations", "text": "Created an onboarding task for Acme Corp." }
+  ],
+  "recommendations": [
+    { "text": "Review the onboarding task for Acme Corp to ensure all steps are covered." },
+    { "text": "Follow up with the sales team on any related upsell opportunities." }
+  ],
+  "metrics": [
+    { "label": "Agent runs", "value": 2 },
+    { "label": "Tool calls", "value": 2 },
+    { "label": "Open tasks", "value": 1 },
+    { "label": "Open tickets", "value": 0 },
+    { "label": "Active deals", "value": 0 }
+  ]
+}
+```
+
+If `OPENAI_API_KEY` is not configured (or the LLM call fails), this
+endpoint still returns `200` with a deterministic, data-only briefing
+(no narrative summary) instead of erroring - it never blocks the UI.
+
+---
+
+## Guardrails implemented (build instructions §10)
+
+- **Confirmation gating** - `email.send_message` (and any future tool
+  marked `requiresConfirmation`) never executes without the tool name
+  present in `confirmed_tool_calls` on that exact request.
+- **Scoped tool access** - each agent only sees its category's tools;
+  `strategy_agent` is further hard-restricted to read-only tools at the
+  registry level (not just prompt-level).
+- **Max tool-call cap** - 6 tool calls per agent run by default
+  (`MAX_TOOL_CALLS_PER_AGENT_RUN`).
+- **Multi-tenant isolation** - every tool call requires `organization_id`
+  and the mock data store filters strictly by it (see
+  `tests/test_noltra_ai.py::test_tenant_isolation`).
+- **Input validation** - every tool's arguments are validated against a
+  strict Pydantic schema (`extra="forbid"`) before execution.
+- **Full audit logging** - every tool call, success or failure, is logged
+  with input, duration, and timestamp (`GET /api/v1/memory/{org}/tool-calls`).

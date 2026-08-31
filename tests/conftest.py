@@ -1,0 +1,31 @@
+from __future__ import annotations
+
+import time
+
+import jwt
+import pytest
+
+from src.config import settings
+
+TEST_JWT_SECRET = "test-jwt-secret-at-least-32-characters-long"
+
+
+@pytest.fixture(autouse=True)
+def _jwt_secret(monkeypatch):
+    monkeypatch.setattr(settings, "jwt_access_secret", TEST_JWT_SECRET)
+
+
+def make_token(
+    user_id: str = "user-1",
+    organization_id: str = "org-1",
+    exp_delta: int = 3600,
+    secret: str = TEST_JWT_SECRET,
+    algorithm: str = "HS256",
+    **extra_claims,
+) -> str:
+    payload = {"sub": user_id, "organizationId": organization_id, "exp": int(time.time()) + exp_delta, **extra_claims}
+    return jwt.encode(payload, secret, algorithm=algorithm)
+
+
+def auth_headers(**kwargs) -> dict[str, str]:
+    return {"Authorization": f"Bearer {make_token(**kwargs)}"}

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from src.agents import AGENTS, AgentRunner
 from src.briefing import generate_daily_briefing
 from src.llm import LLMTurn
@@ -130,10 +132,52 @@ def test_strategy_agent_is_scoped_to_read_only_tools():
 
 
 def test_agent_definitions_match_orchestrator_agent_list():
-    from src.orchestrator import DELEGATE_TOOL
+    from src.orchestrator import build_delegate_tool
 
-    enum_agents = set(DELEGATE_TOOL["function"]["parameters"]["properties"]["agent_name"]["enum"])
+    enum_agents = set(build_delegate_tool()["function"]["parameters"]["properties"]["agent_name"]["enum"])
     assert enum_agents == set(AGENTS.keys())
+
+
+async def test_orchestrator_blocks_delegation_outside_allowed_agents():
+    llm = ScriptedLLM(
+        [
+            LLMTurn(content=None, tool_calls=[tool_call("delegate_to_agent", {"agent_name": "operations_agent", "task_description": "Create a task"})]),
+            LLMTurn(content="Can't do that here.", tool_calls=[]),
+        ]
+    )
+    orchestrator = Orchestrator(llm_client=llm)
+    request_ctx = ctx()
+    restricted = RequestContext(
+        request_ctx.organization_id,
+        request_ctx.user_id,
+        request_ctx.request_id,
+        allowed_agents=frozenset({"sales_agent"}),
+    )
+    response = await orchestrator.handle_user_input("Create a task", restricted)
+
+    assert response.agent_results == []
+
+
+def test_build_delegate_tool_restricts_enum_to_allowed_agents():
+    from src.orchestrator import build_delegate_tool
+
+    tool = build_delegate_tool(frozenset({"sales_agent", "support_agent"}))
+    enum_agents = set(tool["function"]["parameters"]["properties"]["agent_name"]["enum"])
+    assert enum_agents == {"sales_agent", "support_agent"}
+
+
+def test_validate_allowed_agents_rejects_unknown_names():
+    from src.agents import validate_allowed_agents
+
+    with pytest.raises(ValueError):
+        validate_allowed_agents(["not_a_real_agent"])
+
+
+def test_validate_allowed_agents_none_means_unrestricted():
+    from src.agents import validate_allowed_agents
+
+    assert validate_allowed_agents(None) is None
+    assert validate_allowed_agents(["sales_agent"]) == frozenset({"sales_agent"})
 
 
 async def test_briefing_is_structured_without_llm():

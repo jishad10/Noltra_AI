@@ -246,9 +246,20 @@ AGENTS: dict[str, AgentDefinition] = {
 }
 
 
-def agent_descriptions() -> str:
+def agent_descriptions(allowed: frozenset[str] | None = None) -> str:
     """Kept in sync with the AVAILABLE SPECIALIZED AGENTS block in the orchestrator prompt."""
-    return "\n".join(f"- {a.name} - {a.responsibility}." for a in AGENTS.values())
+    agents = AGENTS.values() if allowed is None else (a for a in AGENTS.values() if a.name in allowed)
+    return "\n".join(f"- {a.name} - {a.responsibility}." for a in agents)
+
+
+def validate_allowed_agents(names: list[str] | None) -> frozenset[str] | None:
+    """None means "every agent allowed" (the default). Raises ValueError on unknown names."""
+    if names is None:
+        return None
+    unknown = sorted(set(names) - set(AGENTS))
+    if unknown:
+        raise ValueError(f"Unknown agent(s) in allowed_agents: {unknown}. Valid agents: {list(AGENTS)}")
+    return frozenset(names)
 
 
 class AgentRunner:

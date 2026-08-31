@@ -11,6 +11,7 @@ from src.memory import MemoryStore
 from src.orchestrator import Orchestrator
 from src.tools.registry import build_default_registry
 
+from .conftest import auth_headers
 from .fakes import ScriptedLLM, tool_call
 
 
@@ -76,13 +77,20 @@ def test_chat_delegates_and_returns_summary():
     )
     response = client.post(
         "/api/v1/chat",
-        json={"organization_id": "org-1", "user_id": "user-1", "message": "Create a task to prepare onboarding"},
+        json={"message": "Create a task to prepare onboarding"},
+        headers=auth_headers(),
     )
     assert response.status_code == 200
     body = response.json()
     assert body["summary"] == "Done - onboarding task created."
     assert body["agent_results"][0]["agent_name"] == "operations_agent"
     assert body["pending_confirmations"] == []
+
+
+def test_chat_without_authorization_header_is_401():
+    client = make_client([])
+    response = client.post("/api/v1/chat", json={"message": "hi"})
+    assert response.status_code == 401
 
 
 def test_chat_surfaces_pending_confirmation():
@@ -96,7 +104,8 @@ def test_chat_surfaces_pending_confirmation():
     )
     response = client.post(
         "/api/v1/chat",
-        json={"organization_id": "org-1", "user_id": "user-1", "message": "Email a@b.com to say hi"},
+        json={"message": "Email a@b.com to say hi"},
+        headers=auth_headers(),
     )
     body = response.json()
     assert body["pending_confirmations"][0]["tool_name"] == "email.send_message"
@@ -111,7 +120,8 @@ def test_run_agent_directly():
     )
     response = client.post(
         "/api/v1/agents/operations_agent/run",
-        json={"organization_id": "org-1", "user_id": "user-1", "task": "Create a task called Direct task"},
+        json={"task": "Create a task called Direct task"},
+        headers=auth_headers(),
     )
     assert response.status_code == 200
     assert response.json()["summary"] == "Created the task."
@@ -121,9 +131,52 @@ def test_run_unknown_agent_is_404():
     client = make_client([])
     response = client.post(
         "/api/v1/agents/not_a_real_agent/run",
-        json={"organization_id": "org-1", "user_id": "user-1", "task": "do something"},
+        json={"task": "do something"},
+        headers=auth_headers(),
     )
     assert response.status_code == 404
+
+
+def test_run_agent_without_authorization_header_is_401():
+    client = make_client([])
+    response = client.post("/api/v1/agents/operations_agent/run", json={"task": "do something"})
+    assert response.status_code == 401
+
+
+def test_run_agent_outside_allowed_agents_is_403():
+    client = make_client([])
+    response = client.post(
+        "/api/v1/agents/operations_agent/run",
+        json={"task": "do something", "allowed_agents": ["sales_agent"]},
+        headers=auth_headers(),
+    )
+    assert response.status_code == 403
+
+
+def test_unknown_allowed_agent_is_400():
+    client = make_client([])
+    response = client.post(
+        "/api/v1/agents/operations_agent/run",
+        json={"task": "do something", "allowed_agents": ["not_a_real_agent"]},
+        headers=auth_headers(),
+    )
+    assert response.status_code == 400
+
+
+def test_chat_delegation_blocked_outside_allowed_agents():
+    client = make_client(
+        [
+            LLMTurn(content=None, tool_calls=[tool_call("delegate_to_agent", {"agent_name": "operations_agent", "task_description": "Create a task"})]),
+            LLMTurn(content="Sorry, I can't do that with the current permissions.", tool_calls=[]),
+        ]
+    )
+    response = client.post(
+        "/api/v1/chat",
+        json={"message": "Create a task", "allowed_agents": ["sales_agent"]},
+        headers=auth_headers(),
+    )
+    assert response.status_code == 200
+    assert response.json()["agent_results"] == []
 
 
 def test_memory_facts_roundtrip():

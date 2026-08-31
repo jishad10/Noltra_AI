@@ -3,21 +3,31 @@
 Base URL (local dev): `http://localhost:8000`
 Interactive docs (auto-generated from this same code): `http://localhost:8000/docs`
 
-All request/response bodies are JSON. There is no auth layer on these
-endpoints by design - the doc scopes auth/org management to the
-surrounding app (see `NOLTRA_AI_AGENT_INSTRUCTIONS.md` §13). Every request
-carries an `organization_id` for multi-tenant isolation instead.
+All request/response bodies are JSON. Most endpoints carry no auth layer
+by design - the doc scopes auth/org management to the surrounding app
+(see `NOLTRA_AI_AGENT_INSTRUCTIONS.md` §13).
 
-The one exception is the `Authorization` header on `POST /api/v1/chat` and
-`POST /api/v1/agents/{agent_name}/run`: it's optional (most traffic needs
-none of it), but if a `Bearer <jwt>` is sent, it's validated (HS256,
-`JWT_ACCESS_SECRET`, unexpired) and threaded through to whichever tools
-the agent(s) end up calling in that turn. Right now the only tools that
-consume it are `meta.*` (see the tool list below) - they call the Meta
-integration already implemented on `mordechaib-backend`
-(`BACKEND_API_URL`) using the caller's own token, and fail with a clear
-tool error if no token was supplied. An invalid/expired/wrong-algorithm
-token on either endpoint is rejected with `401` before any agent runs.
+`POST /api/v1/chat` and `POST /api/v1/agents/{agent_name}/run` are the
+exception: both **require**
+
+```http
+Authorization: Bearer <access_token>
+```
+
+The token must be HS256-signed with `JWT_ACCESS_SECRET` and unexpired
+(`401` otherwise). Its claims are the *only* source of identity for the
+request - there is no `organization_id`/`user_id` in the body:
+
+| Claim | Used as |
+|---|---|
+| `sub` | `user_id` |
+| `organizationId` | `organization_id` |
+
+The same token is also threaded through to any tool the agent(s) end up
+calling in that turn - currently only `meta.*` tools consume it (they call
+the Meta integration on `mordechaib-backend` using the caller's own token,
+and fail with a clear tool error if it's somehow missing by the time a
+tool runs).
 
 ## Endpoint index
 
@@ -69,19 +79,19 @@ Send it typed text or a transcribed voice note; the orchestrator
 classifies intent, delegates to one or more specialized agents, and
 returns one plain-language summary - never raw tool output.
 
+Requires `Authorization: Bearer <access_token>` - see **Auth** above.
+`organization_id`/`user_id` come from the token, not the body.
+
 ### Request body
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `organization_id` | string | yes | Tenant/organization id |
-| `user_id` | string | yes | Id of the user sending the message |
 | `message` | string | yes | Typed message or transcribed voice note text |
 | `confirmed_tool_calls` | string[] | no | Tool names the user has explicitly confirmed in this turn (see **Confirmation flow** below). Default `[]` |
+| `allowed_agents` | string[] \| null | no | Restrict this request to a subset of agent names (see `GET /api/v1/agents`). `null`/omitted = every agent allowed (default). An unknown name is a `400`; delegating outside the list is refused rather than executed |
 
 ```json
 {
-  "organization_id": "org-123",
-  "user_id": "user-1",
   "message": "I just closed the deal with Acme Corp for $12,000, set up their onboarding, and send them a welcome email",
   "confirmed_tool_calls": []
 }
@@ -213,8 +223,6 @@ name included in `confirmed_tool_calls`:
 
 ```json
 {
-  "organization_id": "org-123",
-  "user_id": "user-1",
   "message": "Yes, send it",
   "confirmed_tool_calls": ["email.send_message"]
 }
@@ -240,7 +248,9 @@ orchestrator asks instead of guessing - `agent_results` stays empty and
 
 | Status | When |
 |---|---|
-| `503` | `OPENAI_API_KEY` is not configured |
+| `401` | `Authorization` header missing, malformed, or the token is invalid/expired/not `HS256` |
+| `400` | `allowed_agents` contains an unknown agent name |
+| `503` | `OPENAI_API_KEY` or `JWT_ACCESS_SECRET` is not configured |
 | `422` | Request body fails validation (e.g. missing `message`) |
 
 ---
@@ -289,6 +299,9 @@ debugging/testing a single agent in isolation - normal traffic should go
 through `POST /api/v1/chat` so the Chief of Staff can route it and produce
 a unified summary.
 
+Requires `Authorization: Bearer <access_token>` - see **Auth** above.
+`organization_id`/`user_id` come from the token, not the body.
+
 ### Path parameters
 
 | Name | Description |
@@ -299,15 +312,12 @@ a unified summary.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `organization_id` | string | yes | |
-| `user_id` | string | yes | |
 | `task` | string | yes | Self-contained task description - the agent will not see any other context |
 | `confirmed_tool_calls` | string[] | no | Same semantics as in `/chat` |
+| `allowed_agents` | string[] \| null | no | If set, the path's `agent_name` must be included or the request is refused (`403`) |
 
 ```json
 {
-  "organization_id": "org-123",
-  "user_id": "user-1",
   "task": "Create a support ticket: customer cannot log in, priority high",
   "confirmed_tool_calls": []
 }
@@ -342,8 +352,11 @@ Same shape as one entry of `chat`'s `agent_results` (see above).
 
 | Status | When |
 |---|---|
+| `401` | `Authorization` header missing, malformed, or the token is invalid/expired/not `HS256` |
 | `404` | `agent_name` isn't a known agent |
-| `503` | `OPENAI_API_KEY` is not configured |
+| `400` | `allowed_agents` contains an unknown agent name |
+| `403` | `allowed_agents` was set and doesn't include the path's `agent_name` |
+| `503` | `OPENAI_API_KEY` or `JWT_ACCESS_SECRET` is not configured |
 
 ---
 
@@ -581,14 +594,13 @@ plus optional filters mirroring the backend's query params: `date` (or
 `metrics`/`period`.
 
 **Auth:** these tools need the *caller's own* JWT, which they get from
-`RequestContext.access_token` - populated only when the inbound
-`POST /api/v1/chat` or `POST /api/v1/agents/{agent_name}/run` request
-carried `Authorization: Bearer <access_token>` (HS256, `JWT_ACCESS_SECRET`,
-unexpired - invalid tokens are rejected with `401` before any agent runs).
-If an agent calls a `meta.*` tool without a token in context (no header was
-sent), the tool returns a normal tool failure - "No authenticated Meta
-session for this request..." - which the agent relays in plain language
-instead of silently failing or making an unauthenticated call.
+`RequestContext.access_token`. Since `POST /api/v1/chat` and
+`POST /api/v1/agents/{agent_name}/run` both require a valid bearer token
+(see **Auth** at the top of this doc), every request reaching a tool
+already carries one. The tool still checks defensively and returns a
+normal tool failure - "No authenticated Meta session for this request..."
+- rather than making an unauthenticated call, in case `ToolContext` is
+ever constructed some other way (e.g. directly in tests).
 
 Backend error responses (`403`, etc.) are surfaced as the tool's `error`
 field as-is; connectivity failures are reported as a tool failure rather

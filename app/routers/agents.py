@@ -4,10 +4,10 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from src.agents import AGENTS
+from src.agents import AGENTS, validate_allowed_agents
 from src.types import RequestContext
 
-from ..auth import get_access_token
+from ..auth import AuthenticatedUser, get_current_user
 from ..deps import get_memory, get_runner
 from ..schemas import AgentInfo, AgentResultOut, AgentRunRequest
 
@@ -40,7 +40,9 @@ def list_agents() -> list[AgentInfo]:
     description=(
         "Bypasses the orchestrator and runs one agent with a task description you provide "
         "directly. Useful for debugging/testing an agent in isolation - normal traffic should "
-        "go through POST /api/v1/chat so the Chief of Staff can route it."
+        "go through POST /api/v1/chat so the Chief of Staff can route it.\n\n"
+        "Requires `Authorization: Bearer <access_token>` - `organization_id` and `user_id` come "
+        "from the token's `organizationId`/`sub` claims, not the request body."
     ),
 )
 async def run_agent(
@@ -48,19 +50,27 @@ async def run_agent(
     payload: AgentRunRequest,
     runner=Depends(get_runner),
     memory=Depends(get_memory),
-    access_token: str | None = Depends(get_access_token),
+    user: AuthenticatedUser = Depends(get_current_user),
 ) -> AgentResultOut:
     if agent_name not in AGENTS:
         raise HTTPException(status_code=404, detail=f"Unknown agent '{agent_name}'. Valid agents: {list(AGENTS)}")
 
+    try:
+        allowed_agents = validate_allowed_agents(payload.allowed_agents)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if allowed_agents is not None and agent_name not in allowed_agents:
+        raise HTTPException(status_code=403, detail=f"Agent '{agent_name}' is not permitted for this request.")
+
     ctx = RequestContext(
-        organization_id=payload.organization_id,
-        user_id=payload.user_id,
+        organization_id=user.organization_id,
+        user_id=user.user_id,
         request_id=str(uuid.uuid4()),
         confirmed_tool_calls=frozenset(payload.confirmed_tool_calls),
-        access_token=access_token,
+        access_token=user.token,
+        allowed_agents=allowed_agents,
     )
-    business_context = memory.get_relevant_context(payload.organization_id, payload.task)
+    business_context = memory.get_relevant_context(user.organization_id, payload.task)
     try:
         result = await runner.run(agent_name, payload.task, ctx, business_context)
     except RuntimeError as exc:

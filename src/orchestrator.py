@@ -6,33 +6,38 @@ from .memory import MemoryStore
 from .tools.registry import ToolRegistry, build_default_registry
 from .types import AgentResult, OrchestratorResponse, PendingConfirmation, RequestContext
 
-DELEGATE_TOOL = {
-    "type": "function",
-    "function": {
-        "name": "delegate_to_agent",
-        "description": (
-            "Hand a distinct piece of work to one specialized agent. Call this once per "
-            "distinct piece of work in the user's message - a single message may need "
-            "multiple calls to different agents."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "agent_name": {"type": "string", "enum": list(AGENTS.keys())},
-                "task_description": {
-                    "type": "string",
-                    "description": (
-                        "A clear, self-contained task description for the agent. It will not "
-                        "see the user's raw message - include all necessary detail: names, "
-                        "amounts, dates, and context."
-                    ),
+def build_delegate_tool(allowed_agents: frozenset[str] | None = None) -> dict:
+    agent_names = list(AGENTS.keys()) if allowed_agents is None else [n for n in AGENTS if n in allowed_agents]
+    return {
+        "type": "function",
+        "function": {
+            "name": "delegate_to_agent",
+            "description": (
+                "Hand a distinct piece of work to one specialized agent. Call this once per "
+                "distinct piece of work in the user's message - a single message may need "
+                "multiple calls to different agents."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "agent_name": {"type": "string", "enum": agent_names},
+                    "task_description": {
+                        "type": "string",
+                        "description": (
+                            "A clear, self-contained task description for the agent. It will not "
+                            "see the user's raw message - include all necessary detail: names, "
+                            "amounts, dates, and context."
+                        ),
+                    },
                 },
+                "required": ["agent_name", "task_description"],
+                "additionalProperties": False,
             },
-            "required": ["agent_name", "task_description"],
-            "additionalProperties": False,
         },
-    },
-}
+    }
+
+
+DELEGATE_TOOL = build_delegate_tool()
 
 CLARIFY_TOOL = {
     "type": "function",
@@ -53,7 +58,7 @@ CLARIFY_TOOL = {
 }
 
 
-def build_orchestrator_system_prompt(business_context: str = "") -> str:
+def build_orchestrator_system_prompt(business_context: str = "", allowed_agents: frozenset[str] | None = None) -> str:
     return f"""You are Noltra's AI Chief of Staff - the central intelligence for a small
 business owner. Your job is to turn what they say or type into completed
 work, by understanding what they need and coordinating the right
@@ -69,7 +74,7 @@ calendar, email, and notes - the owner should be able to just talk, and
 the right things happen.
 
 AVAILABLE SPECIALIZED AGENTS
-{agent_descriptions()}
+{agent_descriptions(allowed_agents)}
 
 HOW YOU OPERATE
 1. Read the input (voice note transcript or typed message) plus the
@@ -131,7 +136,7 @@ class Orchestrator:
             return OrchestratorResponse(ctx.request_id, "Please tell me what you would like Noltra to handle.")
 
         business_context = self.memory.get_relevant_context(ctx.organization_id, text)
-        system = build_orchestrator_system_prompt(business_context)
+        system = build_orchestrator_system_prompt(business_context, ctx.allowed_agents)
 
         agent_results: list[AgentResult] = []
         pending: list[PendingConfirmation] = []
@@ -143,18 +148,26 @@ class Orchestrator:
             agent_name = args["agent_name"]
             if agent_name not in AGENTS:
                 return f"Unknown agent '{agent_name}'.", None
+            if ctx.allowed_agents is not None and agent_name not in ctx.allowed_agents:
+                # Defense in depth - the delegate tool's enum already excludes these, but the
+                # LLM's tool call args aren't guaranteed to obey the schema.
+                return f"Access denied: agent '{agent_name}' is not permitted for this request.", None
 
             result = await self.runner.run(agent_name, args["task_description"], ctx, business_context)
             agent_results.append(result)
             pending.extend(result.pending_confirmations)
             return result.summary, None
 
+        # Skip the delegate tool entirely if allowed_agents resolved to an empty set -
+        # an empty `enum` in the tool schema would be rejected by the LLM API.
+        tools = [CLARIFY_TOOL] if ctx.allowed_agents == frozenset() else [build_delegate_tool(ctx.allowed_agents), CLARIFY_TOOL]
+
         try:
             summary, _ = await run_tool_use_loop(
                 self.llm_client,
                 system,
                 text,
-                [DELEGATE_TOOL, CLARIFY_TOOL],
+                tools,
                 execute_tool,
                 max_iterations=6,
             )

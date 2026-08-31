@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import time
-
-import jwt
 import pytest
 from fastapi.testclient import TestClient
 
@@ -16,18 +13,8 @@ from src.orchestrator import Orchestrator
 from src.tools.registry import build_default_registry
 from src.types import ToolContext
 
+from .conftest import auth_headers, make_token
 from .fakes import ScriptedLLM, tool_call
-
-TEST_SECRET = "test-jwt-secret"
-
-
-@pytest.fixture(autouse=True)
-def _jwt_secret(monkeypatch):
-    monkeypatch.setattr(settings, "jwt_access_secret", TEST_SECRET)
-
-
-def _token(secret: str = TEST_SECRET, exp_delta: int = 3600) -> str:
-    return jwt.encode({"sub": "user-1", "exp": int(time.time()) + exp_delta}, secret, algorithm="HS256")
 
 
 def make_client(script: list[LLMTurn]) -> TestClient:
@@ -72,24 +59,17 @@ def test_meta_tools_registered_and_scoped_correctly():
 # ---------------------------------------------------------------------------
 
 
-def test_chat_without_authorization_header_still_works():
-    client = make_client(
-        [
-            LLMTurn(content=None, tool_calls=[tool_call("delegate_to_agent", {"agent_name": "operations_agent", "task_description": "Create a task"})]),
-            LLMTurn(content=None, tool_calls=[tool_call("tasks.create_task", {"title": "Task"})]),
-            LLMTurn(content="Done.", tool_calls=[]),
-            LLMTurn(content="Done.", tool_calls=[]),
-        ]
-    )
-    response = client.post("/api/v1/chat", json={"organization_id": "org-1", "user_id": "user-1", "message": "Create a task"})
-    assert response.status_code == 200
+def test_chat_without_authorization_header_is_401():
+    client = make_client([])
+    response = client.post("/api/v1/chat", json={"message": "Create a task"})
+    assert response.status_code == 401
 
 
 def test_chat_with_invalid_authorization_header_is_401():
     client = make_client([])
     response = client.post(
         "/api/v1/chat",
-        json={"organization_id": "org-1", "user_id": "user-1", "message": "hi"},
+        json={"message": "hi"},
         headers={"Authorization": "Bearer not-a-real-token"},
     )
     assert response.status_code == 401
@@ -123,7 +103,7 @@ def test_meta_tool_forwards_request_jwt_to_backend(monkeypatch):
     monkeypatch.setattr("src.tools.meta.httpx.get", fake_get)
 
     registry = build_default_registry()
-    token = _token()
+    token = make_token()
     ctx = ToolContext(organization_id="org-1", user_id="user-1", agent_name="marketing_agent", request_id="req-1", access_token=token)
     result = registry.invoke("meta.get_connection", {}, ctx)
 
@@ -146,7 +126,7 @@ def test_meta_tool_relays_backend_error(monkeypatch):
     monkeypatch.setattr("src.tools.meta.httpx.get", fake_get)
 
     registry = build_default_registry()
-    ctx = ToolContext(organization_id="org-1", user_id="user-1", agent_name="marketing_agent", request_id="req-1", access_token=_token())
+    ctx = ToolContext(organization_id="org-1", user_id="user-1", agent_name="marketing_agent", request_id="req-1", access_token=make_token())
     result = registry.invoke("meta.get_page_posts", {"page_id": "p1"}, ctx)
 
     assert result.success is False
@@ -155,7 +135,7 @@ def test_meta_tool_relays_backend_error(monkeypatch):
 
 def test_meta_tool_rejects_conflicting_date_params():
     registry = build_default_registry()
-    ctx = ToolContext(organization_id="org-1", user_id="user-1", agent_name="marketing_agent", request_id="req-1", access_token=_token())
+    ctx = ToolContext(organization_id="org-1", user_id="user-1", agent_name="marketing_agent", request_id="req-1", access_token=make_token())
     result = registry.invoke("meta.get_page_posts", {"page_id": "p1", "date": "2026-08-01", "from_date": "2026-08-01"}, ctx)
     assert result.success is False
     assert "date" in result.error.lower()
@@ -163,7 +143,7 @@ def test_meta_tool_rejects_conflicting_date_params():
 
 def test_meta_tool_requires_paired_from_to_date():
     registry = build_default_registry()
-    ctx = ToolContext(organization_id="org-1", user_id="user-1", agent_name="marketing_agent", request_id="req-1", access_token=_token())
+    ctx = ToolContext(organization_id="org-1", user_id="user-1", agent_name="marketing_agent", request_id="req-1", access_token=make_token())
     result = registry.invoke("meta.get_page_posts", {"page_id": "p1", "from_date": "2026-08-01"}, ctx)
     assert result.success is False
     assert "together" in result.error.lower()
@@ -198,11 +178,25 @@ def test_chat_token_reaches_meta_tool(monkeypatch):
             LLMTurn(content="No pages connected yet.", tool_calls=[]),
         ]
     )
-    token = _token()
+    token = make_token()
     response = client.post(
         "/api/v1/chat",
-        json={"organization_id": "org-1", "user_id": "user-1", "message": "Check our Meta connection"},
+        json={"message": "Check our Meta connection"},
         headers={"Authorization": f"Bearer {token}"},
     )
     assert response.status_code == 200
     assert captured["headers"]["Authorization"] == f"Bearer {token}"
+
+
+def test_chat_identity_comes_from_token_not_body():
+    client = make_client(
+        [
+            LLMTurn(content="Hi there.", tool_calls=[]),
+        ]
+    )
+    response = client.post(
+        "/api/v1/chat",
+        json={"message": "hi"},
+        headers=auth_headers(user_id="user-42", organization_id="org-42"),
+    )
+    assert response.status_code == 200

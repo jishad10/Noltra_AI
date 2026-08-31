@@ -68,7 +68,26 @@ class OpenAIChatClient:
             kwargs["tool_choice"] = (
                 {"type": "function", "function": {"name": force_tool}} if force_tool else "auto"
             )
-        response = await client.chat.completions.create(**kwargs)
+
+        from openai import APIError, BadRequestError
+
+        try:
+            response = await client.chat.completions.create(**kwargs)
+        except BadRequestError as exc:
+            if tools and "reasoning_effort" in str(exc):
+                # Some reasoning-capable models (e.g. the gpt-5 family) default to a
+                # reasoning_effort that's incompatible with function tools on
+                # /v1/chat/completions - the API's own error tells us to retry with it
+                # explicitly disabled, so do that once instead of surfacing a 500.
+                try:
+                    response = await client.chat.completions.create(**kwargs, reasoning_effort="none")
+                except APIError as retry_exc:
+                    raise RuntimeError(f"OpenAI request failed: {retry_exc}") from retry_exc
+            else:
+                raise RuntimeError(f"OpenAI request failed: {exc}") from exc
+        except APIError as exc:
+            raise RuntimeError(f"OpenAI request failed: {exc}") from exc
+
         message = response.choices[0].message
         calls = [
             LLMToolCall(id=tc.id, name=tc.function.name, arguments=json.loads(tc.function.arguments or "{}"))

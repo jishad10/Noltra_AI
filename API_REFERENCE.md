@@ -87,13 +87,11 @@ Requires `Authorization: Bearer <access_token>` - see **Auth** above.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `message` | string | yes | Typed message or transcribed voice note text |
-| `confirmed_tool_calls` | string[] | no | Tool names the user has explicitly confirmed in this turn (see **Confirmation flow** below). Default `[]` |
 | `allowed_agents` | string[] \| null | no | Restrict this request to a subset of agent names (see `GET /api/v1/agents`). `null`/omitted = every agent allowed (default). An unknown name is a `400`; delegating outside the list is refused rather than executed |
 
 ```json
 {
-  "message": "I just closed the deal with Acme Corp for $12,000, set up their onboarding, and send them a welcome email",
-  "confirmed_tool_calls": []
+  "message": "I just closed the deal with Acme Corp for $12,000, set up their onboarding, and send them a welcome email"
 }
 ```
 
@@ -104,7 +102,7 @@ Requires `Authorization: Bearer <access_token>` - see **Auth** above.
 | `request_id` | string | Id for this turn (also stamped on every tool call log) |
 | `summary` | string | The Chief of Staff's plain-language report back to the user |
 | `agent_results` | `AgentResult[]` | One entry per agent that was delegated to (empty if the orchestrator only asked a clarifying question) |
-| `pending_confirmations` | `PendingConfirmation[]` | Actions that were **not** taken because they need explicit confirmation |
+| `pending_confirmations` | `PendingConfirmation[]` | Always `[]` today - no registered tool requires confirmation, so every tool call an agent decides to make executes immediately. Reserved for a future tool marked `requiresConfirmation` |
 | `clarifying_question` | string \| null | Set (and `agent_results` empty) if the orchestrator needs more info before acting |
 
 **`AgentResult`**
@@ -115,7 +113,7 @@ Requires `Authorization: Bearer <access_token>` - see **Auth** above.
 | `summary` | string | That agent's own plain-language summary of what it did |
 | `tool_calls` | `ToolCallLog[]` | Every tool call this agent made (see below) |
 | `data` | any[] | Raw result payload returned by each tool call, in order |
-| `pending_confirmations` | `PendingConfirmation[]` | This agent's own pending confirmations (also rolled up to the top-level list) |
+| `pending_confirmations` | `PendingConfirmation[]` | This agent's own pending confirmations (always `[]` today - see note above) |
 
 **`ToolCallLog`**
 
@@ -188,45 +186,15 @@ Requires `Authorization: Bearer <access_token>` - see **Auth** above.
 }
 ```
 
-### Confirmation flow
+### No confirmation gate
 
-Tools marked `requiresConfirmation` (currently `email.send_message`) never
-execute on the first pass. Instead they show up in `pending_confirmations`:
-
-```json
-{
-  "request_id": "req-9",
-  "summary": "I've drafted the welcome email for Acme Corp but need your go-ahead before sending it.",
-  "agent_results": [
-    {
-      "agent_name": "sales_agent",
-      "summary": "Drafted the email; confirmation required before sending.",
-      "tool_calls": [],
-      "data": [],
-      "pending_confirmations": [
-        {
-          "tool_name": "email.send_message",
-          "agent_name": "sales_agent",
-          "args": { "recipient": "hello@acme.com", "subject": "Welcome to the team!", "body": "..." },
-          "message": "Please confirm before I do this: Send an email to a customer or contact. Externally visible - requires explicit user confirmation."
-        }
-      ]
-    }
-  ],
-  "pending_confirmations": [ /* same entry, rolled up */ ],
-  "clarifying_question": null
-}
-```
-
-To proceed, resend the **same** (or a "go ahead") message with the tool
-name included in `confirmed_tool_calls`:
-
-```json
-{
-  "message": "Yes, send it",
-  "confirmed_tool_calls": ["email.send_message"]
-}
-```
+Every registered tool - including `email.send_message` - executes as soon
+as an agent decides to call it, in the same request. Nothing in the
+current tool registry is marked `requiresConfirmation`, so
+`pending_confirmations` is always `[]`; there's no second round-trip to
+approve an action before it happens. The mechanism still exists in the
+tool framework (`AgentTool.requires_confirmation`) for a future tool that
+needs it, but no tool uses it today.
 
 ### Clarifying questions
 
@@ -313,13 +281,11 @@ Requires `Authorization: Bearer <access_token>` - see **Auth** above.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `task` | string | yes | Self-contained task description - the agent will not see any other context |
-| `confirmed_tool_calls` | string[] | no | Same semantics as in `/chat` |
 | `allowed_agents` | string[] \| null | no | If set, the path's `agent_name` must be included or the request is refused (`403`) |
 
 ```json
 {
-  "task": "Create a support ticket: customer cannot log in, priority high",
-  "confirmed_tool_calls": []
+  "task": "Create a support ticket: customer cannot log in, priority high"
 }
 ```
 
@@ -371,8 +337,8 @@ Lists the full tool registry - every API/integration any agent can call
 |---|---|---|
 | `name` | string | Dotted name, e.g. `"crm.create_deal"` |
 | `description` | string | Shown to the LLM |
-| `category` | string | `crm`, `tasks`, `calendar`, `reminders`, `support`, or `email` |
-| `requires_confirmation` | boolean | If `true`, never auto-executes (see [Confirmation flow](#confirmation-flow)) |
+| `category` | string | `crm`, `tasks`, `calendar`, `reminders`, `support`, `email`, `meta`, or `meta_support` |
+| `requires_confirmation` | boolean | If `true`, never auto-executes. No tool in the registry sets this today - it's a framework capability reserved for future use |
 | `read_only` | boolean | If `true`, safe for `strategy_agent` |
 | `input_schema` | object | JSON Schema for the tool's arguments |
 
@@ -380,9 +346,9 @@ Lists the full tool registry - every API/integration any agent can call
 [
   {
     "name": "email.send_message",
-    "description": "Send an email to a customer or contact. Externally visible - requires explicit user confirmation.",
+    "description": "Send an email to a customer or contact. Externally visible - only do this when the task explicitly instructs it.",
     "category": "email",
-    "requires_confirmation": true,
+    "requires_confirmation": false,
     "read_only": false,
     "input_schema": {
       "type": "object",
@@ -400,27 +366,35 @@ Lists the full tool registry - every API/integration any agent can call
 
 ### Full tool list
 
-| Tool | Category | Confirmation? | Read-only? |
-|---|---|---|---|
-| `crm.create_contact` | crm | | |
-| `crm.update_contact` | crm | | |
-| `crm.log_interaction` | crm | | |
-| `crm.create_deal` | crm | | |
-| `crm.update_deal_stage` | crm | | |
-| `crm.list_deals` | crm | | yes |
-| `crm.list_contacts` | crm | | yes |
-| `tasks.create_task` | tasks | | |
-| `tasks.assign_task` | tasks | | |
-| `tasks.complete_task` | tasks | | |
-| `tasks.list_open_tasks` | tasks | | yes |
-| `calendar.create_event` | calendar | | |
-| `calendar.find_availability` | calendar | | yes |
-| `reminders.schedule_reminder` | reminders | | |
-| `support.create_ticket` | support | | |
-| `support.update_ticket_status` | support | | |
-| `support.list_tickets` | support | | yes |
-| `email.draft_message` | email | | |
-| `email.send_message` | email | **yes** | |
+All tools have `requires_confirmation: false` today.
+
+| Tool | Category | Read-only? |
+|---|---|---|
+| `crm.create_contact` | crm | |
+| `crm.update_contact` | crm | |
+| `crm.log_interaction` | crm | |
+| `crm.create_deal` | crm | |
+| `crm.update_deal_stage` | crm | |
+| `crm.list_deals` | crm | yes |
+| `crm.list_contacts` | crm | yes |
+| `tasks.create_task` | tasks | |
+| `tasks.assign_task` | tasks | |
+| `tasks.complete_task` | tasks | |
+| `tasks.list_open_tasks` | tasks | yes |
+| `calendar.create_event` | calendar | |
+| `calendar.find_availability` | calendar | yes |
+| `reminders.schedule_reminder` | reminders | |
+| `support.create_ticket` | support | |
+| `support.update_ticket_status` | support | |
+| `support.list_tickets` | support | yes |
+| `email.draft_message` | email | |
+| `email.send_message` | email | |
+| `meta.get_connection` | meta | yes |
+| `meta.get_page_posts` | meta | yes |
+| `meta.get_page_insights` | meta | yes |
+| `meta.get_page_overview` | meta | yes |
+| `meta.get_post_comments` | meta_support | yes |
+| `meta.get_page_messages` | meta_support | yes |
 
 ---
 
@@ -624,9 +598,9 @@ than raising.
 
 ## Guardrails implemented (build instructions §10)
 
-- **Confirmation gating** - `email.send_message` (and any future tool
-  marked `requiresConfirmation`) never executes without the tool name
-  present in `confirmed_tool_calls` on that exact request.
+- **Agent access control** - `allowed_agents` on `/chat` and
+  `/agents/{agent_name}/run` restricts a request to a subset of agents;
+  omitted = every agent allowed (default).
 - **Scoped tool access** - each agent only sees its category's tools;
   `strategy_agent` is further hard-restricted to read-only tools at the
   registry level (not just prompt-level).

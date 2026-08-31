@@ -47,22 +47,9 @@ async def test_orchestrator_clarifying_question_short_circuits():
     assert response.agent_results == []
 
 
-async def test_agent_runner_surfaces_pending_confirmation_and_recovers():
-    registry = build_default_registry()
-    llm = ScriptedLLM(
-        [
-            LLMTurn(content=None, tool_calls=[tool_call("email.send_message", {"recipient": "a@b.com", "subject": "Hi", "body": "Hello"})]),
-            LLMTurn(content="I've drafted this but need your confirmation before sending.", tool_calls=[]),
-        ]
-    )
-    runner = AgentRunner(registry, llm)
-    result = await runner.run("sales_agent", "Email a@b.com to say hi", ctx())
-
-    assert result.pending_confirmations[0].tool_name == "email.send_message"
-    assert "confirmation" in result.summary.lower()
-
-
-async def test_confirmed_tool_call_executes():
+async def test_email_send_message_executes_immediately_no_confirmation_needed():
+    """No tool in the registry requires confirmation - email.send_message (the one tool
+    that used to) now sends in a single pass, no confirmed_tool_calls round-trip needed."""
     registry = build_default_registry()
     llm = ScriptedLLM(
         [
@@ -71,19 +58,46 @@ async def test_confirmed_tool_call_executes():
         ]
     )
     runner = AgentRunner(registry, llm)
-    result = await runner.run("sales_agent", "Send the email now", ctx(confirmed=frozenset({"email.send_message"})))
+    result = await runner.run("sales_agent", "Email a@b.com to say hi", ctx())
 
     assert result.pending_confirmations == []
     assert result.tool_calls[0].success is True
+    assert result.summary == "Sent the email."
 
 
-def test_confirmation_blocks_customer_facing_tool():
+async def test_tool_result_data_reaches_the_model_not_just_display_message():
+    """Regression test: the LLM must see the actual tool payload (e.g. record fields), not
+    just a display message like "Found 1 contact(s)." - otherwise it can't reference real
+    data (names, ids, ...) in its final answer."""
+    registry = build_default_registry()
+    registry.invoke(
+        "crm.create_contact",
+        {"name": "Jane Doe", "email": "jane@example.com"},
+        ToolContext("org-1", "user-1", "sales_agent", "req-0"),
+    )
+
+    llm = ScriptedLLM(
+        [
+            LLMTurn(content=None, tool_calls=[tool_call("crm.list_contacts", {})]),
+            LLMTurn(content="Your only contact is Jane Doe.", tool_calls=[]),
+        ]
+    )
+    runner = AgentRunner(registry, llm)
+    result = await runner.run("sales_agent", "Who are my contacts?", ctx())
+
+    assert result.summary == "Your only contact is Jane Doe."
+    second_call_messages = llm.calls[1]["messages"]
+    tool_message = next(m for m in second_call_messages if m["role"] == "tool")
+    assert "jane@example.com" in tool_message["content"]
+    assert "Jane Doe" in tool_message["content"]
+
+
+def test_send_message_does_not_require_confirmation():
     registry = build_default_registry(MockDataStore())
     tool_ctx = ToolContext("org-1", "user-1", "sales_agent", "req-2")
     result = registry.invoke("email.send_message", {"recipient": "a@b.com", "subject": "Hi", "body": "Hello"}, tool_ctx)
 
-    assert not result.success
-    assert result.error == "Confirmation required"
+    assert result.success
 
 
 def test_draft_message_does_not_require_confirmation():

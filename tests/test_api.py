@@ -93,13 +93,15 @@ def test_chat_without_authorization_header_is_401():
     assert response.status_code == 401
 
 
-def test_chat_surfaces_pending_confirmation():
+def test_chat_sends_email_without_confirmation_round_trip():
+    """No tool requires confirmation, so email.send_message executes in the same turn -
+    no pending_confirmations, no confirmed_tool_calls resend needed."""
     client = make_client(
         [
             LLMTurn(content=None, tool_calls=[tool_call("delegate_to_agent", {"agent_name": "sales_agent", "task_description": "Email a@b.com to say hi"})]),
             LLMTurn(content=None, tool_calls=[tool_call("email.send_message", {"recipient": "a@b.com", "subject": "Hi", "body": "Hello"})]),
-            LLMTurn(content="Drafted, needs confirmation before sending.", tool_calls=[]),
-            LLMTurn(content="I've drafted the email but need your go-ahead to send it.", tool_calls=[]),
+            LLMTurn(content="Sent the email.", tool_calls=[]),
+            LLMTurn(content="Sent the email to a@b.com.", tool_calls=[]),
         ]
     )
     response = client.post(
@@ -108,7 +110,8 @@ def test_chat_surfaces_pending_confirmation():
         headers=auth_headers(),
     )
     body = response.json()
-    assert body["pending_confirmations"][0]["tool_name"] == "email.send_message"
+    assert body["pending_confirmations"] == []
+    assert body["agent_results"][0]["tool_calls"][0]["success"] is True
 
 
 def test_run_agent_directly():

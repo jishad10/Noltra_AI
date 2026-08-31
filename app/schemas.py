@@ -48,10 +48,6 @@ class AgentResultOut(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str = Field(..., description="Typed message or transcribed voice note text")
-    confirmed_tool_calls: list[str] = Field(
-        default_factory=list,
-        description="Tool names the user has explicitly confirmed in this turn (e.g. ['email.send_message'])",
-    )
     allowed_agents: list[str] | None = Field(
         default=None,
         description="Restrict this request to a subset of agent names (see GET /api/v1/agents). Omit to allow every agent (default).",
@@ -83,7 +79,6 @@ class AgentInfo(BaseModel):
 
 class AgentRunRequest(BaseModel):
     task: str = Field(..., description="Self-contained task description for this agent")
-    confirmed_tool_calls: list[str] = Field(default_factory=list)
     allowed_agents: list[str] | None = Field(
         default=None,
         description="Restrict this request to a subset of agent names. The path's {agent_name} must be included if set. Omit to allow every agent (default).",

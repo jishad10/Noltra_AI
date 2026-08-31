@@ -1,10 +1,27 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from typing import Any
 
 from .llm import LLMClient, run_tool_use_loop
 from .tools.registry import ToolRegistry
 from .types import AgentResult, PendingConfirmation, RequestContext, ToolContext
+
+MAX_TOOL_RESULT_CHARS = 4000
+
+
+def _serialize_tool_data(data: Any) -> str:
+    """The model only ever sees this string, never `result.data` itself - it has to be
+    the actual payload (not just a display message) or the model can't reference the
+    real contents of anything a read/list tool returns."""
+    try:
+        text = json.dumps(data, default=str)
+    except TypeError:
+        text = str(data)
+    if len(text) > MAX_TOOL_RESULT_CHARS:
+        text = text[:MAX_TOOL_RESULT_CHARS] + "... (truncated)"
+    return text
 
 SHARED_OPERATING_RULES = """OPERATING RULES
 - Only use tools relevant to the task you were given by the AI Chief of
@@ -78,7 +95,7 @@ AGENTS: dict[str, AgentDefinition] = {
         tools_available_note=(
             "crm.create_contact, crm.update_contact, crm.log_interaction, crm.create_deal, "
             "crm.update_deal_stage, crm.list_deals, crm.list_contacts, tasks.create_task, "
-            "reminders.schedule_reminder, email.draft_message, email.send_message (confirmation-gated)."
+            "reminders.schedule_reminder, email.draft_message, email.send_message."
         ),
         tool_categories=("crm", "tasks", "reminders", "email"),
     ),
@@ -110,7 +127,7 @@ AGENTS: dict[str, AgentDefinition] = {
     ),
     "support_agent": AgentDefinition(
         name="support_agent",
-        responsibility="customer support tickets, service issues, tracking and responding to customer problems",
+        responsibility="customer support tickets, service issues, tracking and responding to customer problems, comments/messages on connected social (Meta/Facebook/Instagram) pages",
         identity_and_agenda=(
             "You are the Customer Support Agent for Noltra, an AI-powered Chief of Staff for "
             "small business owners.\n\nYOUR AGENDA\nMake sure no customer issue falls through the "
@@ -138,12 +155,12 @@ AGENTS: dict[str, AgentDefinition] = {
             "- Do not manage page-level posting, campaigns, or performance insights - that's the "
             "Marketing Agent's domain."
         ),
-        tools_available_note="support.create_ticket, support.update_ticket_status, support.list_tickets, tasks.create_task (only tied to resolving a ticket), email.draft_message, email.send_message (confirmation-gated), meta.get_post_comments, meta.get_page_messages (read-only; require the request to carry an authenticated Meta session).",
+        tools_available_note="support.create_ticket, support.update_ticket_status, support.list_tickets, tasks.create_task (only tied to resolving a ticket), email.draft_message, email.send_message, meta.get_post_comments, meta.get_page_messages (read-only; require the request to carry an authenticated Meta session).",
         tool_categories=("support", "tasks", "email", "meta_support"),
     ),
     "marketing_agent": AgentDefinition(
         name="marketing_agent",
-        responsibility="campaign ideas, customer outreach, engagement content",
+        responsibility="campaign ideas, customer outreach, engagement content, social media (Meta/Facebook/Instagram) posts and page performance",
         identity_and_agenda=(
             "You are the Marketing Agent for Noltra, an AI-powered Chief of Staff for small "
             "business owners.\n\nYOUR AGENDA\nHelp the owner stay visible to customers and "
@@ -176,8 +193,10 @@ AGENTS: dict[str, AgentDefinition] = {
     "strategy_agent": AgentDefinition(
         name="strategy_agent",
         responsibility=(
-            'executive-level insight: business performance, priorities, opportunity analysis. '
-            'Read-only; used for briefings and "how are we doing" questions, not for taking action'
+            'executive-level insight: business performance across sales/operations/support data '
+            '(CRM, tasks, tickets), priorities, opportunity analysis. Read-only; used for '
+            'briefings and "how are we doing" questions, not for taking action, and not for '
+            'social media posts/insights - that\'s the Marketing Agent'
         ),
         identity_and_agenda=(
             "You are the Business Strategy Agent for Noltra, an AI-powered Chief of Staff for "
@@ -203,7 +222,10 @@ AGENTS: dict[str, AgentDefinition] = {
             "recommendation implies an action, describe the action for the owner or hand it off - "
             "do not perform it.\n"
             "- Do not speculate beyond what the data shows. If data is insufficient to answer "
-            "confidently, say so rather than guessing."
+            "confidently, say so rather than guessing.\n"
+            "- Do not answer questions about social media posts, comments, messages, or page "
+            "insights - you have no tools for that. That's the Marketing Agent (posts/insights) "
+            "or Support Agent (comments/messages)."
         ),
         tools_available_note=(
             "crm.list_deals, crm.list_contacts, tasks.list_open_tasks, support.list_tickets - all "
@@ -289,7 +311,10 @@ class AgentRunner:
             if not result.success and result.error == "Confirmation required":
                 pending.append(PendingConfirmation(name, agent_name, args, result.display_message or ""))
             if result.success:
-                return result.display_message or "Done.", result.data
+                content = result.display_message or "Done."
+                if result.data is not None:
+                    content = f"{content}\nResult data: {_serialize_tool_data(result.data)}"
+                return content, result.data
             return f"Error: {result.error}", {"tool": name, "error": result.error}
 
         summary, data = await run_tool_use_loop(

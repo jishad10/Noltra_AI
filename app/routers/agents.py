@@ -66,7 +66,6 @@ async def run_agent(
         organization_id=user.organization_id,
         user_id=user.user_id,
         request_id=str(uuid.uuid4()),
-        confirmed_tool_calls=frozenset(payload.confirmed_tool_calls),
         access_token=user.token,
         allowed_agents=allowed_agents,
     )

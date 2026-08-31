@@ -38,10 +38,9 @@ def build_tools(store: MockDataStore) -> list[AgentTool]:
         AgentTool("email.draft_message", "Draft an email without sending it.", "email", DraftMessageInput, draft_message),
         AgentTool(
             "email.send_message",
-            "Send an email to a customer or contact. Externally visible — requires explicit user confirmation.",
+            "Send an email to a customer or contact. Externally visible - only do this when the task explicitly instructs it.",
             "email",
             SendMessageInput,
             send_message,
-            requires_confirmation=True,
         ),
     ]

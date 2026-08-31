@@ -3,10 +3,21 @@
 Base URL (local dev): `http://localhost:8000`
 Interactive docs (auto-generated from this same code): `http://localhost:8000/docs`
 
-All request/response bodies are JSON. There is no auth layer in this
-module by design - the doc scopes auth/org management to the surrounding
-app (see `NOLTRA_AI_AGENT_INSTRUCTIONS.md` §13). Every request carries an
-`organization_id` for multi-tenant isolation instead.
+All request/response bodies are JSON. There is no auth layer on these
+endpoints by design - the doc scopes auth/org management to the
+surrounding app (see `NOLTRA_AI_AGENT_INSTRUCTIONS.md` §13). Every request
+carries an `organization_id` for multi-tenant isolation instead.
+
+The one exception is the `Authorization` header on `POST /api/v1/chat` and
+`POST /api/v1/agents/{agent_name}/run`: it's optional (most traffic needs
+none of it), but if a `Bearer <jwt>` is sent, it's validated (HS256,
+`JWT_ACCESS_SECRET`, unexpired) and threaded through to whichever tools
+the agent(s) end up calling in that turn. Right now the only tools that
+consume it are `meta.*` (see the tool list below) - they call the Meta
+integration already implemented on `mordechaib-backend`
+(`BACKEND_API_URL`) using the caller's own token, and fail with a clear
+tool error if no token was supplied. An invalid/expired/wrong-algorithm
+token on either endpoint is rejected with `401` before any agent runs.
 
 ## Endpoint index
 
@@ -541,6 +552,61 @@ morning.
 If `OPENAI_API_KEY` is not configured (or the LLM call fails), this
 endpoint still returns `200` with a deterministic, data-only briefing
 (no narrative summary) instead of erroring - it never blocks the UI.
+
+---
+
+## Meta (Facebook/Instagram) tools
+
+Like every other integration, Meta is a **tool module**
+(`src/tools/meta.py`) that agents call through the normal delegate/
+tool-use loop - not a standalone REST surface. It's a thin client for the
+Meta integration already implemented on the `mordechaib-backend` service
+(`BACKEND_API_URL`, default `https://mordechaib-backend.onrender.com`).
+This app never talks to Meta/Facebook/Instagram directly and never issues
+its own tokens.
+
+| Tool | Category (→ agent) | Purpose |
+|---|---|---|
+| `meta.get_connection` | `meta` → marketing_agent | Connection status + connected pages |
+| `meta.get_page_posts` | `meta` → marketing_agent | Posts for a page |
+| `meta.get_page_insights` | `meta` → marketing_agent | Performance insights/metrics for a page |
+| `meta.get_page_overview` | `meta` → marketing_agent | Combined posts/comments/messages/insights for a page |
+| `meta.get_post_comments` | `meta_support` → support_agent | Comments on a specific post |
+| `meta.get_page_messages` | `meta_support` → support_agent | Direct messages for a page |
+
+All six are read-only and take a `page_id` (and `post_id` for comments),
+plus optional filters mirroring the backend's query params: `date` (or
+`from_date`+`to_date` together, never combined with `date`), `start_time`/
+`end_time`, `timezone_offset`, `limit`, and (insights/overview only)
+`metrics`/`period`.
+
+**Auth:** these tools need the *caller's own* JWT, which they get from
+`RequestContext.access_token` - populated only when the inbound
+`POST /api/v1/chat` or `POST /api/v1/agents/{agent_name}/run` request
+carried `Authorization: Bearer <access_token>` (HS256, `JWT_ACCESS_SECRET`,
+unexpired - invalid tokens are rejected with `401` before any agent runs).
+If an agent calls a `meta.*` tool without a token in context (no header was
+sent), the tool returns a normal tool failure - "No authenticated Meta
+session for this request..." - which the agent relays in plain language
+instead of silently failing or making an unauthenticated call.
+
+Backend error responses (`403`, etc.) are surfaced as the tool's `error`
+field as-is; connectivity failures are reported as a tool failure rather
+than raising.
+
+`meta.get_connection` response shape (`data.metadata.pages[]`):
+
+```json
+{
+  "data": {
+    "metadata": {
+      "pages": [
+        { "id": "123", "name": "My Page", "instagramBusinessAccount": null }
+      ]
+    }
+  }
+}
+```
 
 ---
 

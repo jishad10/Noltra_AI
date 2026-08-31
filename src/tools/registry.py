@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from . import calendar, crm, email, reminders, support, tasks
+from . import calendar, crm, email, meta, reminders, support, tasks
 from .base import AgentTool, ToolRegistry
 from .store import MockDataStore
 
 __all__ = ["AgentTool", "ToolRegistry", "MockDataStore", "build_default_registry"]
 
-_CATEGORY_MODULES = (crm, tasks, calendar, reminders, support, email)
+_CATEGORY_MODULES = (crm, tasks, calendar, reminders, support, email, meta)
 
 
 def build_default_registry(store: MockDataStore | None = None) -> ToolRegistry:

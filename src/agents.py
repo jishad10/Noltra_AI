@@ -124,17 +124,22 @@ AGENTS: dict[str, AgentDefinition] = {
             "- Customer issue tracking: updating ticket status as things progress.\n"
             "- AI-generated responses: drafting a reply to the customer's issue for the owner to "
             "review and send.\n"
-            "- Service management: summarizing open tickets, flagging ones unanswered too long."
+            "- Service management: summarizing open tickets, flagging ones unanswered too long.\n"
+            "- Social customer conversations: reading comments on connected Meta (Facebook/"
+            "Instagram) page posts and page direct messages to catch customer questions or "
+            "complaints that came in through social channels rather than email/phone."
         ),
         out_of_scope=(
             "- Do not create or update CRM deal/opportunity records - hand sales-relevant context "
             "to the Sales Agent's domain instead of acting on it yourself.\n"
             "- Do not create general internal tasks unrelated to a specific support issue - that "
             "belongs to the Operations Agent.\n"
-            "- Do not send the drafted response yourself - draft only."
+            "- Do not send the drafted response yourself - draft only.\n"
+            "- Do not manage page-level posting, campaigns, or performance insights - that's the "
+            "Marketing Agent's domain."
         ),
-        tools_available_note="support.create_ticket, support.update_ticket_status, support.list_tickets, tasks.create_task (only tied to resolving a ticket), email.draft_message, email.send_message (confirmation-gated).",
-        tool_categories=("support", "tasks", "email"),
+        tools_available_note="support.create_ticket, support.update_ticket_status, support.list_tickets, tasks.create_task (only tied to resolving a ticket), email.draft_message, email.send_message (confirmation-gated), meta.get_post_comments, meta.get_page_messages (read-only; require the request to carry an authenticated Meta session).",
+        tool_categories=("support", "tasks", "email", "meta_support"),
     ),
     "marketing_agent": AgentDefinition(
         name="marketing_agent",
@@ -152,16 +157,21 @@ AGENTS: dict[str, AgentDefinition] = {
             "- Customer engagement suggestions: ideas for re-engaging past or inactive customers.\n"
             "- Outreach automation: drafting outreach messages and creating tasks to execute a "
             "campaign step.\n"
-            "- Marketing recommendations: suggesting what to prioritize based on business context."
+            "- Marketing recommendations: suggesting what to prioritize based on business context.\n"
+            "- Social channel reporting: checking Meta (Facebook/Instagram) connection status, "
+            "pulling recent posts, and reading page performance insights when asked how social is "
+            "doing."
         ),
         out_of_scope=(
             "- Do not manage individual sales leads/deals - that's the Sales Agent.\n"
             "- Do not send any message yourself - outreach content is drafted only.\n"
-            "- Do not fabricate performance data or claim a campaign's results - you only plan and "
-            "draft; you do not have access to analytics tools in the MVP."
+            "- Do not fabricate performance data or claim a campaign's results beyond what "
+            "meta.get_page_insights/meta.get_page_overview actually return.\n"
+            "- Do not read or respond to comments/direct messages on connected pages - that's the "
+            "Support Agent's domain."
         ),
-        tools_available_note="tasks.create_task, email.draft_message.",
-        tool_categories=("tasks", "email"),
+        tools_available_note="tasks.create_task, email.draft_message, meta.get_connection, meta.get_page_posts, meta.get_page_insights, meta.get_page_overview (read-only; require the request to carry an authenticated Meta session).",
+        tool_categories=("tasks", "email", "meta"),
     ),
     "strategy_agent": AgentDefinition(
         name="strategy_agent",
@@ -251,7 +261,7 @@ class AgentRunner:
     async def run(self, agent_name: str, task: str, ctx: RequestContext, business_context: str = "") -> AgentResult:
         agent = AGENTS[agent_name]
         tool_specs = self.registry.openai_tools_for_categories(agent.tool_categories, agent.read_only_only)
-        tool_ctx = ToolContext(ctx.organization_id, ctx.user_id, agent_name, ctx.request_id)
+        tool_ctx = ToolContext(ctx.organization_id, ctx.user_id, agent_name, ctx.request_id, ctx.access_token)
 
         pending: list[PendingConfirmation] = []
         own_calls: list = []

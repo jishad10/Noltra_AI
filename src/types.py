@@ -15,6 +15,7 @@ class RequestContext:
     user_id: str
     request_id: str
     confirmed_tool_calls: frozenset[str] = frozenset()
+    access_token: str | None = None  # bearer JWT from the inbound request, if any
 
 
 @dataclass
@@ -31,6 +32,7 @@ class ToolContext:
     user_id: str
     agent_name: str
     request_id: str
+    access_token: str | None = None
 
 
 @dataclass

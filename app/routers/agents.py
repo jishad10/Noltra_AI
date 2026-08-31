@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from src.agents import AGENTS
 from src.types import RequestContext
 
+from ..auth import get_access_token
 from ..deps import get_memory, get_runner
 from ..schemas import AgentInfo, AgentResultOut, AgentRunRequest
 
@@ -47,6 +48,7 @@ async def run_agent(
     payload: AgentRunRequest,
     runner=Depends(get_runner),
     memory=Depends(get_memory),
+    access_token: str | None = Depends(get_access_token),
 ) -> AgentResultOut:
     if agent_name not in AGENTS:
         raise HTTPException(status_code=404, detail=f"Unknown agent '{agent_name}'. Valid agents: {list(AGENTS)}")
@@ -56,6 +58,7 @@ async def run_agent(
         user_id=payload.user_id,
         request_id=str(uuid.uuid4()),
         confirmed_tool_calls=frozenset(payload.confirmed_tool_calls),
+        access_token=access_token,
     )
     business_context = memory.get_relevant_context(payload.organization_id, payload.task)
     try:

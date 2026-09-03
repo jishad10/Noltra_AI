@@ -206,7 +206,7 @@ def test_calendar_event_tool_forwards_token_and_translates_payload(monkeypatch):
 def test_calendar_list_events_maps_filters_and_relays_errors(monkeypatch):
     captured = {}
 
-    def fake_get(url, headers=None, params=None, json=None, timeout=None):
+    def fake_get(url, headers=None, params=None, timeout=None):
         captured.update(url=url, headers=headers, params=params)
 
         class _Resp:

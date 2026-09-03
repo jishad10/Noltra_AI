@@ -72,8 +72,17 @@ def _backend_request(method: str, path: str, token: str, *, params: dict[str, An
     url = f"{settings.backend_api_url.rstrip('/')}{path}"
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
     clean_params = {key: value for key, value in (params or {}).items() if value is not None}
+    request_kwargs: dict[str, Any] = {
+        "headers": headers,
+        "params": clean_params,
+        "timeout": 30.0,
+    }
+    # httpx.get() does not accept a `json` keyword. Only requests with an
+    # actual JSON body should receive it.
+    if body is not None:
+        request_kwargs["json"] = body
     try:
-        response = getattr(httpx, method)(url, headers=headers, params=clean_params, json=body, timeout=30.0)
+        response = getattr(httpx, method)(url, **request_kwargs)
     except httpx.RequestError as exc:
         raise ValueError("Could not reach the calendar backend.") from exc
 

@@ -171,6 +171,7 @@ class Orchestrator:
                 execute_tool,
                 max_iterations=6,
             )
+
         except TerminateLoop as term:
             return OrchestratorResponse(ctx.request_id, term.text, clarifying_question=term.text)
 

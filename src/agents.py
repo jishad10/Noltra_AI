@@ -122,7 +122,12 @@ AGENTS: dict[str, AgentDefinition] = {
             "- Do not create customer-facing support tickets - that belongs to the Support Agent.\n"
             "- Do not draft external, customer-facing communication."
         ),
-        tools_available_note="tasks.create_task, tasks.assign_task, tasks.complete_task, tasks.list_open_tasks, calendar.create_event, calendar.find_availability.",
+        tools_available_note=(
+            "tasks.create_task, tasks.assign_task, tasks.complete_task, tasks.list_open_tasks, "
+            "calendar.list_connections, calendar.set_default, calendar.create_event, "
+            "calendar.list_events, calendar.get_event, calendar.update_event, "
+            "calendar.find_availability."
+        ),
         tool_categories=("tasks", "calendar"),
     ),
     "support_agent": AgentDefinition(

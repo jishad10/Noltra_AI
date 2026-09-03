@@ -382,6 +382,11 @@ All tools have `requires_confirmation: false` today.
 | `tasks.complete_task` | tasks | |
 | `tasks.list_open_tasks` | tasks | yes |
 | `calendar.create_event` | calendar | |
+| `calendar.list_connections` | calendar | yes |
+| `calendar.set_default` | calendar | |
+| `calendar.list_events` | calendar | yes |
+| `calendar.get_event` | calendar | yes |
+| `calendar.update_event` | calendar | |
 | `calendar.find_availability` | calendar | yes |
 | `reminders.schedule_reminder` | reminders | |
 | `support.create_ticket` | support | |

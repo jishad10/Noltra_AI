@@ -26,6 +26,7 @@ SUBMIT_BRIEFING_TOOL = {
                             "text": {"type": "string"},
                         },
                         "required": ["category", "text"],
+                        
                         "additionalProperties": False,
                     },
                 },

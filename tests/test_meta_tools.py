@@ -149,6 +149,95 @@ def test_meta_tool_requires_paired_from_to_date():
     assert "together" in result.error.lower()
 
 
+def test_calendar_tools_are_registered_and_scoped_to_operations():
+    client = make_client([])
+    names = {t["name"] for t in client.get("/api/v1/tools/agent/operations_agent").json()}
+
+    assert {
+        "calendar.list_connections",
+        "calendar.set_default",
+        "calendar.create_event",
+        "calendar.list_events",
+        "calendar.get_event",
+        "calendar.update_event",
+        "calendar.find_availability",
+    } <= names
+
+
+def test_calendar_event_tool_forwards_token_and_translates_payload(monkeypatch):
+    captured = {}
+
+    def fake_post(url, headers=None, params=None, json=None, timeout=None):
+        captured.update(url=url, headers=headers, params=params, json=json)
+
+        class _Resp:
+            status_code = 201
+            text = ""
+
+            def json(self):
+                return {"success": True, "data": {"id": "event-1"}}
+
+        return _Resp()
+
+    monkeypatch.setattr("src.tools.calendar.httpx.post", fake_post)
+    registry = build_default_registry()
+    token = make_token()
+    ctx = ToolContext("org-1", "user-1", "operations_agent", "req-1", access_token=token)
+    result = registry.invoke(
+        "calendar.create_event",
+        {
+            "title": "Planning",
+            "start_time": "2026-09-10T10:00:00.000Z",
+            "end_time": "2026-09-10T10:30:00.000Z",
+            "attendees": ["guest@example.com"],
+            "timezone": "Asia/Dhaka",
+            "reminder_minutes_before_start": 15,
+        },
+        ctx,
+    )
+
+    assert result.success is True
+    assert captured["headers"]["Authorization"] == f"Bearer {token}"
+    assert captured["url"] == f"{settings.backend_api_url}/api/v1/calendar/events"
+    assert captured["json"]["startTime"] == "2026-09-10T10:00:00.000Z"
+    assert captured["json"]["reminderMinutesBeforeStart"] == 15
+
+
+def test_calendar_list_events_maps_filters_and_relays_errors(monkeypatch):
+    captured = {}
+
+    def fake_get(url, headers=None, params=None, json=None, timeout=None):
+        captured.update(url=url, headers=headers, params=params)
+
+        class _Resp:
+            status_code = 403
+            text = ""
+
+            def json(self):
+                return {"message": "Calendar access denied."}
+
+        return _Resp()
+
+    monkeypatch.setattr("src.tools.calendar.httpx.get", fake_get)
+    registry = build_default_registry()
+    ctx = ToolContext("org-1", "user-1", "operations_agent", "req-1", access_token=make_token())
+    result = registry.invoke(
+        "calendar.list_events",
+        {"page": 2, "limit": 10, "provider": "GOOGLE_CALENDAR", "from_time": "2026-09-01", "to_time": "2026-09-30"},
+        ctx,
+    )
+
+    assert result.success is False
+    assert result.error == "Calendar access denied."
+    assert captured["params"] == {
+        "page": 2,
+        "limit": 10,
+        "provider": "GOOGLE_CALENDAR",
+        "from": "2026-09-01",
+        "to": "2026-09-30",
+    }
+
+
 # ---------------------------------------------------------------------------
 # End-to-end: token on the HTTP request reaches the tool via chat
 # ---------------------------------------------------------------------------

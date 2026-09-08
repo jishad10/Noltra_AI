@@ -240,9 +240,11 @@ class RecordingAnalyzer:
         ctx: RequestContext,
         participants: list[str] | None = None,
         occurred_at: str | None = None,
+        business_context: str | None = None,
     ) -> RecordingAnalysisResult:
         text = " ".join(transcript.strip().split())
-        business_context = self.memory.get_relevant_context(ctx.organization_id, text) if self.memory else ""
+        if business_context is None:
+            business_context = self.memory.get_relevant_context(ctx.organization_id, text) if self.memory else ""
         tools = _actionable_tools(self.registry)
         system = build_analysis_system_prompt(business_context, tools)
 

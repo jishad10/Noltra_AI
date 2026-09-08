@@ -15,6 +15,12 @@ class Settings(BaseSettings):
     jwt_access_secret: str | None = None
     jwt_access_expires_in: str = "1d"
 
+    # Service-to-service credential used exclusively for the backend's internal
+    # AI gateway.  It is deliberately separate from user JWTs: an AI worker
+    # must never receive an end-user access token or provider credentials.
+    ai_actions_shared_secret: str | None = None
+    ai_service_timeout_seconds: float = 30.0
+
     @property
     def llm_configured(self) -> bool:
         return bool(self.openai_api_key)

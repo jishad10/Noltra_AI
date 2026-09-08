@@ -284,6 +284,26 @@ AGENTS: dict[str, AgentDefinition] = {
     ),
 }
 
+# UI clients may use the friendly persona name instead of the stable API id.
+# The orchestrator and tool layer always receive the stable id after resolution.
+_ORCHESTRATOR_ALIASES = frozenset({"orchestrator", "mother", "mother_agent", "laura", "all"})
+_AGENT_REFERENCE_MAP = {
+    **{name.casefold(): name for name in AGENTS},
+    **{agent.display_name.casefold(): name for name, agent in AGENTS.items() if agent.display_name},
+}
+
+
+def resolve_agent_reference(reference: str) -> str | None:
+    """Resolve an API id/persona name; ``None`` means the orchestrator may use all six."""
+    normalized = reference.strip().casefold().replace(" ", "_")
+    if normalized in _ORCHESTRATOR_ALIASES:
+        return None
+    agent_name = _AGENT_REFERENCE_MAP.get(normalized)
+    if agent_name:
+        return agent_name
+    personas = [agent.display_name for agent in AGENTS.values() if agent.display_name]
+    raise ValueError(f"Unknown agent '{reference}'. Valid agent ids: {list(AGENTS)}; personas: {personas}; or 'orchestrator'.")
+
 
 def agent_descriptions(allowed: frozenset[str] | None = None) -> str:
     """Kept in sync with the AVAILABLE SPECIALIZED AGENTS block in the orchestrator prompt."""
@@ -292,13 +312,26 @@ def agent_descriptions(allowed: frozenset[str] | None = None) -> str:
 
 
 def validate_allowed_agents(names: list[str] | None) -> frozenset[str] | None:
-    """None means "every agent allowed" (the default). Raises ValueError on unknown names."""
+    """None means every agent; accepts stable ids and display/persona names."""
     if names is None:
         return None
-    unknown = sorted(set(names) - set(AGENTS))
+    resolved: set[str] = set()
+    unknown: list[str] = []
+    for name in names:
+        try:
+            agent_name = resolve_agent_reference(name)
+        except ValueError:
+            unknown.append(name)
+            continue
+        if agent_name is None:
+            # "orchestrator" is not a specialist and therefore cannot be a
+            # member of a restrictive list. Omit it to allow all agents.
+            unknown.append(name)
+        else:
+            resolved.add(agent_name)
     if unknown:
-        raise ValueError(f"Unknown agent(s) in allowed_agents: {unknown}. Valid agents: {list(AGENTS)}")
-    return frozenset(names)
+        raise ValueError(f"Unknown or non-specialist agent(s) in allowed_agents: {sorted(unknown)}. Valid agents: {list(AGENTS)}")
+    return frozenset(resolved)
 
 
 class AgentRunner:

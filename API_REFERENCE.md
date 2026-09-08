@@ -36,6 +36,9 @@ tool runs).
 | GET | `/health` | Service health check |
 | POST | `/api/v1/chat` | Talk to the AI Chief of Staff (main entry point) |
 | POST | `/api/v1/recordings/analyze` | Analyze a call/Zoom/meeting transcript (analysis only - see below) |
+| POST | `/api/v1/ai/jobs/analyze-source` | Service-authenticated source analysis using backend-owned context; submits only pending Task/Meeting proposals |
+| POST | `/api/v1/ai/agents/{agentId}/heartbeat` | Forward an AI agent heartbeat to the backend internal gateway |
+| POST | `/api/v1/ai/jobs/{jobId}/events` | Forward validated AI job progress to the backend internal gateway |
 | GET | `/api/v1/agents` | List specialized agents |
 | POST | `/api/v1/agents/{agent_name}/run` | Run one agent directly (bypasses the orchestrator) |
 | GET | `/api/v1/tools` | List every registered tool |
@@ -46,6 +49,34 @@ tool runs).
 | POST | `/api/v1/memory/{organization_id}/facts` | Upsert an entity fact |
 | GET | `/api/v1/memory/{organization_id}/tool-calls` | Audit log of tool calls |
 | GET | `/api/v1/briefing/{organization_id}` | Generate the daily executive briefing |
+
+## AI gateway job workflow
+
+The three `/api/v1/ai/*` routes require:
+
+```http
+x-ai-actions-secret: <AI_ACTIONS_SHARED_SECRET>
+```
+
+They are for trusted backend-to-AI traffic, not browser clients. The source
+analysis route reads the source and organization through the backend's
+read-only `/internal/ai` gateway, runs the model, then submits only idempotent
+`CREATE_TASK` or `SCHEDULE_MEETING` proposals to the backend. It does not call
+any side-effect endpoint.
+
+```json
+{
+  "schemaVersion": "1.0",
+  "jobId": "job-123",
+  "organizationId": "org-123",
+  "agent": {"id": "operations-agent", "name": "Operations Agent"},
+  "source": {"type": "ZOOM_MEETING", "id": "meeting-123"}
+}
+```
+
+The backend must provide `GET /internal/ai/sources/{sourceType}/{sourceId}/context`
+and `GET /internal/ai/organizations/{organizationId}/context`; it owns all raw
+data, signed media URLs, approval records, and external execution.
 
 ---
 
@@ -88,13 +119,20 @@ Requires `Authorization: Bearer <access_token>` - see **Auth** above.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `message` | string | yes | Typed message or transcribed voice note text |
-| `allowed_agents` | string[] \| null | no | Restrict this request to a subset of agent names (see `GET /api/v1/agents`). `null`/omitted = every agent allowed (default). An unknown name is a `400`; delegating outside the list is refused rather than executed |
+| `agent` | string \| null | no | Conversation target. Omit it, or use `orchestrator`/`Laura`, for the Chief of Staff to choose among all six agents. Use a stable id such as `sales_agent` or persona name such as `Stitch` to select one specialist. |
+| `allowed_agents` | string[] \| null | no | Advanced restriction to stable ids or persona names. `null`/omitted = every agent allowed. An unknown name is a `400`; delegating outside the list is refused rather than executed. |
 
 ```json
 {
-  "message": "I just closed the deal with Acme Corp for $12,000, set up their onboarding, and send them a welcome email"
+  "message": "I just closed the deal with Acme Corp for $12,000, set up their onboarding, and send them a welcome email",
+  "agent": "orchestrator"
 }
 ```
+
+To talk only with Sales, use `"agent": "Stitch"` (or
+`"agent": "sales_agent"`). The six personas are Stitch (Sales), Classy
+(Customer Support), Busy (Operations), Dexter (Strategy), Happy (Design), and
+Sosi (Marketing).
 
 ### Response `200`
 

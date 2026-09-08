@@ -194,6 +194,33 @@ def test_chat_delegation_blocked_outside_allowed_agents():
     assert response.json()["agent_results"] == []
 
 
+def test_chat_accepts_a_persona_name_to_select_one_specialist():
+    client = make_client(
+        [
+            LLMTurn(content=None, tool_calls=[tool_call("delegate_to_agent", {"agent_name": "sales_agent", "task_description": "Summarize the pipeline"})]),
+            LLMTurn(content="The sales pipeline has been summarized.", tool_calls=[]),
+            LLMTurn(content="Here is the sales summary.", tool_calls=[]),
+        ]
+    )
+    response = client.post(
+        "/api/v1/chat",
+        json={"message": "How is the sales pipeline?", "agent": "Stitch"},
+        headers=auth_headers(),
+    )
+    assert response.status_code == 200
+    assert response.json()["agent_results"][0]["agent_name"] == "sales_agent"
+
+
+def test_chat_rejects_an_unknown_persona_name():
+    client = make_client([])
+    response = client.post(
+        "/api/v1/chat",
+        json={"message": "Hello", "agent": "Not a Noltra agent"},
+        headers=auth_headers(),
+    )
+    assert response.status_code == 400
+
+
 def test_memory_facts_roundtrip():
     client = make_client([])
     create = client.post(

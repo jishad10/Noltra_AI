@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import hmac
 from dataclasses import dataclass
 
 import jwt
-from fastapi import Depends, HTTPException
+from fastapi import Depends, Header, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from src.config import settings
@@ -66,3 +67,12 @@ def get_current_user(credentials: HTTPAuthorizationCredentials | None = Depends(
         email=payload.get("email"),
         is_platform_admin=bool(payload.get("isPlatformAdmin", False)),
     )
+
+
+def require_ai_service(x_ai_actions_secret: str | None = Header(default=None)) -> None:
+    """Authenticate trusted backend-to-AI traffic without accepting a user JWT."""
+    configured = settings.ai_actions_shared_secret
+    if not configured:
+        raise HTTPException(status_code=503, detail="AI_ACTIONS_SHARED_SECRET is not configured on this server.")
+    if not x_ai_actions_secret or not hmac.compare_digest(x_ai_actions_secret, configured):
+        raise HTTPException(status_code=401, detail="Invalid AI service credential.")

@@ -48,9 +48,16 @@ class AgentResultOut(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str = Field(..., description="Typed message or transcribed voice note text")
+    agent: str | None = Field(
+        default=None,
+        description=(
+            "Optional conversation target: 'orchestrator' (or 'Laura') lets the Chief of Staff route across all six agents; "
+            "use a stable id such as 'sales_agent' or a persona name such as 'Stitch' to restrict the turn to one specialist."
+        ),
+    )
     allowed_agents: list[str] | None = Field(
         default=None,
-        description="Restrict this request to a subset of agent names (see GET /api/v1/agents). Omit to allow every agent (default).",
+        description="Optional advanced restriction to a subset of stable ids or persona names. Omit to allow every agent (default).",
     )
 
 
@@ -208,3 +215,83 @@ class HealthOut(BaseModel):
     llm_provider: str
     llm_model: str
     llm_configured: bool
+
+
+# ---------------------------------------------------------------------------
+# /ai/jobs and service-to-service gateway
+# ---------------------------------------------------------------------------
+
+
+AISourceType = Literal["CALL_AUDIO", "CALL_TRANSCRIPT", "ZOOM_MEETING", "GOOGLE_MEET", "CHAT_MESSAGE"]
+
+
+class AIAgentRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=200)
+    name: str = Field(min_length=1, max_length=200)
+
+
+class AISourceRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: AISourceType
+    id: str = Field(min_length=1, max_length=200)
+
+
+class SourceAnalysisJobRequest(BaseModel):
+    """Work item sent by the backend after it has created an AI job.
+
+    The client intentionally submits source references only: transcript/audio and
+    organization data are retrieved from the backend's internal read-only API.
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    schema_version: str = Field(default="1.0", alias="schemaVersion", min_length=1, max_length=20)
+    job_id: str = Field(alias="jobId", min_length=1, max_length=200)
+    organization_id: str = Field(alias="organizationId", min_length=1, max_length=200)
+    agent: AIAgentRef
+    source: AISourceRef
+    generated_at: str | None = Field(default=None, alias="generatedAt")
+    idempotency_key: str | None = Field(default=None, alias="idempotencyKey", min_length=1, max_length=200)
+
+
+class ProposalSubmissionOut(BaseModel):
+    proposal_id: str
+    action_type: Literal["CREATE_TASK", "SCHEDULE_MEETING"]
+    backend_result: dict[str, Any] = Field(default_factory=dict)
+
+
+class SourceAnalysisJobResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    job_id: str
+    organization_id: str
+    source: AISourceRef
+    analysis: RecordingAnalysisResponse
+    submitted_proposals: list[ProposalSubmissionOut] = Field(default_factory=list)
+
+
+class AgentHeartbeatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    schema_version: str = Field(default="1.0", alias="schemaVersion", min_length=1, max_length=20)
+    job_id: str | None = Field(default=None, alias="jobId", max_length=200)
+    organization_id: str = Field(alias="organizationId", min_length=1, max_length=200)
+    status: Literal["ACTIVE", "IDLE", "DEGRADED", "OFFLINE"]
+    reported_at: str = Field(alias="reportedAt", min_length=1, max_length=100)
+
+
+class JobEventRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    schema_version: str = Field(default="1.0", alias="schemaVersion", min_length=1, max_length=20)
+    organization_id: str = Field(alias="organizationId", min_length=1, max_length=200)
+    agent_id: str = Field(alias="agentId", min_length=1, max_length=200)
+    source_type: AISourceType = Field(alias="sourceType")
+    source_id: str = Field(alias="sourceId", min_length=1, max_length=200)
+    status: Literal["QUEUED", "RUNNING", "COMPLETED", "FAILED"]
+    progress: int = Field(ge=0, le=100)
+    summary: str | None = Field(default=None, max_length=2000)
+    generated_at: str = Field(alias="generatedAt", min_length=1, max_length=100)

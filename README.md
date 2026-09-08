@@ -28,6 +28,29 @@ uv run pytest
 Tests never call the real OpenAI API - a `ScriptedLLM` test double
 (`tests/fakes.py`) drives the same tool-use loop deterministically.
 
+## Backend AI gateway integration
+
+Set `AI_ACTIONS_SHARED_SECRET` to the same service-to-service secret used by
+the backend. The AI service exposes `POST /api/v1/ai/jobs/analyze-source` for
+backend-created call/meeting jobs. It accepts only a job, organization, agent,
+and source reference; it does not accept a transcript, user JWT, or provider
+credential.
+
+For a job, the service reads only these backend-owned endpoints using that
+secret and `x-organization-id`:
+
+- `GET /internal/ai/sources/{sourceType}/{sourceId}/context`
+- `GET /internal/ai/organizations/{organizationId}/context`
+- `POST /internal/ai/jobs/{jobId}/events`
+- `POST /api/v1/ai-actions/proposals`
+
+The returned analysis is converted only into `CREATE_TASK` and
+`SCHEDULE_MEETING` proposals. It never calls task, calendar, CRM, email, or
+meeting-creation endpoints. The backend remains responsible for validation,
+approval, execution, and audit storage. Agent liveness and run progress may be
+forwarded through `POST /api/v1/ai/agents/{agentId}/heartbeat` and
+`POST /api/v1/ai/jobs/{jobId}/events`.
+
 ## Layout
 
 ```

@@ -24,6 +24,8 @@ def list_agents() -> list[AgentInfo]:
     return [
         AgentInfo(
             name=a.name,
+            display_name=a.display_name,
+            gender=a.gender,
             responsibility=a.responsibility,
             tool_categories=list(a.tool_categories),
             read_only_only=a.read_only_only,

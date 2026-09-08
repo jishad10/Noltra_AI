@@ -65,12 +65,67 @@ class ChatResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# /recordings/analyze
+# ---------------------------------------------------------------------------
+
+
+class RecordingAnalysisRequest(BaseModel):
+    transcript: str = Field(..., description="Full call or meeting transcript text")
+    source: Literal["call", "zoom", "meeting"] = Field(..., description="Where this recording came from")
+    participants: list[str] | None = Field(default=None, description="Names of people on the call/meeting")
+    occurred_at: str | None = Field(default=None, description="ISO 8601 timestamp the call/meeting happened at")
+
+
+class ExtractedTaskOut(BaseModel):
+    name: str
+    type: str
+    agent_name: str
+    tool_name: str
+    required_body: dict[str, Any] = Field(default_factory=dict)
+    risk_level: str | None = None
+
+
+class SentimentScoreOut(BaseModel):
+    positive: float
+    neutral: float
+    negative: float
+
+
+class SentimentAnalysisOut(BaseModel):
+    score: SentimentScoreOut
+
+
+class CustomerIntelligenceOut(BaseModel):
+    health_score: float
+    risk_level: str
+
+
+class PatternDetectionOut(BaseModel):
+    value_proposition: float
+    pricing_objection: float
+    budget_approval: float
+    market_trends: float
+    follow_up_requests: float
+
+
+class RecordingAnalysisResponse(BaseModel):
+    request_id: str
+    agents: list[str] = Field(default_factory=list)
+    tasks: list[ExtractedTaskOut] = Field(default_factory=list)
+    sentiment_analysis: SentimentAnalysisOut
+    customer_intelligence: CustomerIntelligenceOut
+    pattern_detection: PatternDetectionOut
+
+
+# ---------------------------------------------------------------------------
 # /agents
 # ---------------------------------------------------------------------------
 
 
 class AgentInfo(BaseModel):
     name: str
+    display_name: str | None = None
+    gender: str | None = None
     responsibility: str
     tool_categories: list[str]
     read_only_only: bool

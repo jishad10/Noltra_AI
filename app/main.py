@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from .routers import agents, briefing, chat, health, memory, tools
+from .routers import agents, briefing, chat, health, memory, recordings, tools
 from .state import build_app_state
 
 
@@ -40,6 +40,7 @@ app.include_router(agents.router)
 app.include_router(tools.router)
 app.include_router(memory.router)
 app.include_router(briefing.router)
+app.include_router(recordings.router)
 
 
 @app.get("/", include_in_schema=False)

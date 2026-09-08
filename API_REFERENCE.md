@@ -35,6 +35,7 @@ tool runs).
 |---|---|---|
 | GET | `/health` | Service health check |
 | POST | `/api/v1/chat` | Talk to the AI Chief of Staff (main entry point) |
+| POST | `/api/v1/recordings/analyze` | Analyze a call/Zoom/meeting transcript (analysis only - see below) |
 | GET | `/api/v1/agents` | List specialized agents |
 | POST | `/api/v1/agents/{agent_name}/run` | Run one agent directly (bypasses the orchestrator) |
 | GET | `/api/v1/tools` | List every registered tool |
@@ -223,6 +224,109 @@ orchestrator asks instead of guessing - `agent_results` stays empty and
 
 ---
 
+## POST `/api/v1/recordings/analyze`
+
+The second entry point for the AI agent layer, alongside `/chat`: send it a phone
+call or Zoom/meeting transcript and the AI Chief of Staff analyzes it. Unlike
+`/chat`, this endpoint **never executes anything** - no tool is called, nothing is
+created. It returns a proposal: a list of concrete follow-up tasks (each tied to
+one real registered tool, with a body already validated against that tool's own
+schema and ready to POST elsewhere - e.g. via `POST /api/v1/agents/{agent_name}/run`
+or a future dedicated "execute task" endpoint), plus sentiment analysis, customer
+intelligence, and pattern detection.
+
+Requires `Authorization: Bearer <access_token>` - see **Auth** above.
+`organization_id`/`user_id` come from the token, not the body.
+
+### Request body
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `transcript` | string | yes | Full call or meeting transcript text |
+| `source` | `"call"` \| `"zoom"` \| `"meeting"` | yes | Where this recording came from |
+| `participants` | string[] \| null | no | Names of people on the call/meeting |
+| `occurred_at` | string (ISO 8601) \| null | no | When the call/meeting happened |
+
+```json
+{
+  "transcript": "...call transcript text...",
+  "source": "zoom",
+  "participants": ["Mahbubur", "Sales rep"],
+  "occurred_at": "2026-05-06T09:00:00Z"
+}
+```
+
+### Response `200`
+
+| Field | Type | Description |
+|---|---|---|
+| `request_id` | string | Id for this analysis run |
+| `agents` | string[] | Which specialized agents' domains were relevant to this transcript |
+| `tasks` | `ExtractedTask[]` | Proposed follow-up tasks - only ones backed by a real tool with a schema-valid body |
+| `sentiment_analysis` | object | `{ "score": { "positive": number, "neutral": number, "negative": number } }`, each out of 100 |
+| `customer_intelligence` | object | `{ "health_score": number, "risk_level": string }`, health score out of 100 |
+| `pattern_detection` | object | `{ "value_proposition", "pricing_objection", "budget_approval", "market_trends", "follow_up_requests" }`, each out of 100 |
+
+**`ExtractedTask`**
+
+| Field | Type | Description |
+|---|---|---|
+| `name` | string | Short human-readable task name, e.g. `"Schedule meeting with Mahbubur"` |
+| `type` | string | `zoom_meeting`, `meeting`, `regular_task`, `reminder`, `follow_up_email`, `support_ticket`, or `crm_update` |
+| `agent_name` | string | Which agent owns this task's tool |
+| `tool_name` | string | The exact registered tool (see `GET /api/v1/tools`) this task maps to |
+| `required_body` | object | Validated against `tool_name`'s own JSON Schema - a ready-to-POST argument body |
+| `risk_level` | `"low"` \| `"medium"` \| `"high"` \| null | Set only when this specific task carries real business risk |
+
+```json
+{
+  "request_id": "8b3e...",
+  "agents": ["operations_agent"],
+  "tasks": [
+    {
+      "name": "Schedule meeting with Mahbubur",
+      "type": "zoom_meeting",
+      "agent_name": "operations_agent",
+      "tool_name": "calendar.create_event",
+      "required_body": {
+        "title": "Meeting with Mahbubur",
+        "start_time": "2026-05-13T10:00:00Z",
+        "end_time": "2026-05-13T10:30:00Z"
+      },
+      "risk_level": null
+    }
+  ],
+  "sentiment_analysis": { "score": { "positive": 70, "neutral": 20, "negative": 10 } },
+  "customer_intelligence": { "health_score": 82, "risk_level": "low" },
+  "pattern_detection": {
+    "value_proposition": 60,
+    "pricing_objection": 10,
+    "budget_approval": 40,
+    "market_trends": 5,
+    "follow_up_requests": 75
+  }
+}
+```
+
+### Why tasks can be dropped
+
+A task only ever reaches the response if the model chose a real `tool_name` owned by
+the stated `agent_name` (per that agent's tool categories) **and** its
+`required_body` validates against that tool's own Pydantic schema. Anything else
+(an invented tool, a mismatched agent, a body missing required fields) is silently
+dropped rather than surfaced as a broken proposal - this endpoint intentionally
+never lets the model post an arbitrary/unvalidated body.
+
+### Errors
+
+| Status | When |
+|---|---|
+| `401` | `Authorization` header missing, malformed, or the token is invalid/expired/not `HS256` |
+| `422` | `transcript` is blank, or the request body fails validation |
+| `503` | `OPENAI_API_KEY` or `JWT_ACCESS_SECRET` is not configured |
+
+---
+
 ## GET `/api/v1/agents`
 
 List every specialized agent and its routing description (build
@@ -233,6 +337,8 @@ instructions §6).
 | Field | Type | Description |
 |---|---|---|
 | `name` | string | One of `sales_agent`, `operations_agent`, `support_agent`, `marketing_agent`, `strategy_agent`, `design_agent` |
+| `display_name` | string \| null | Persona name shown to end users (Stitch, Busy, Classy, Sosi, Dexter, Happy) |
+| `gender` | string \| null | Persona gender, where defined |
 | `responsibility` | string | One-line routing description (kept in sync with the orchestrator prompt) |
 | `tool_categories` | string[] | Tool categories this agent can use |
 | `read_only_only` | boolean | `true` only for `strategy_agent` - it is technically restricted to read-only tools |
@@ -242,6 +348,8 @@ instructions §6).
 [
   {
     "name": "sales_agent",
+    "display_name": "Stitch",
+    "gender": null,
     "responsibility": "leads, opportunities, pipeline, proposal follow-ups, customer/deal-related follow-through",
     "tool_categories": ["crm", "tasks", "reminders", "email"],
     "read_only_only": false,
@@ -249,6 +357,8 @@ instructions §6).
   },
   {
     "name": "strategy_agent",
+    "display_name": "Dexter",
+    "gender": "male",
     "responsibility": "executive-level insight: business performance, priorities, opportunity analysis. Read-only; used for briefings and \"how are we doing\" questions, not for taking action",
     "tool_categories": ["crm", "tasks", "support"],
     "read_only_only": true,
@@ -256,6 +366,12 @@ instructions §6).
   }
 ]
 ```
+
+Persona names: `sales_agent` = Stitch, `support_agent` = Classy (female),
+`operations_agent` = Busy (male), `strategy_agent` = Dexter (male), `design_agent`
+= Happy (female), `marketing_agent` = Sosi. These are display metadata only - every
+other endpoint (`allowed_agents`, `agent_name` in results, `/agents/{agent_name}/run`,
+etc.) still uses the functional identifier (`sales_agent`, not `stitch`).
 
 ---
 

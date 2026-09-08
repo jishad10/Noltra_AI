@@ -52,6 +52,8 @@ class AgentDefinition:
     tool_categories: tuple[str, ...]
     read_only_only: bool = False
     max_tool_calls_per_run: int = 6
+    display_name: str | None = None  # persona name shown to end users, e.g. "Stitch"
+    gender: str | None = None  # persona gender, if defined for this agent
 
     def system_prompt(self, business_context: str) -> str:
         return (
@@ -98,6 +100,7 @@ AGENTS: dict[str, AgentDefinition] = {
             "reminders.schedule_reminder, email.draft_message, email.send_message."
         ),
         tool_categories=("crm", "tasks", "reminders", "email"),
+        display_name="Stitch",
     ),
     "operations_agent": AgentDefinition(
         name="operations_agent",
@@ -129,6 +132,8 @@ AGENTS: dict[str, AgentDefinition] = {
             "calendar.find_availability."
         ),
         tool_categories=("tasks", "calendar"),
+        display_name="Busy",
+        gender="male",
     ),
     "support_agent": AgentDefinition(
         name="support_agent",
@@ -162,6 +167,8 @@ AGENTS: dict[str, AgentDefinition] = {
         ),
         tools_available_note="support.create_ticket, support.update_ticket_status, support.list_tickets, tasks.create_task (only tied to resolving a ticket), email.draft_message, email.send_message, meta.get_post_comments, meta.get_page_messages (read-only; require the request to carry an authenticated Meta session).",
         tool_categories=("support", "tasks", "email", "meta_support"),
+        display_name="Classy",
+        gender="female",
     ),
     "marketing_agent": AgentDefinition(
         name="marketing_agent",
@@ -194,6 +201,7 @@ AGENTS: dict[str, AgentDefinition] = {
         ),
         tools_available_note="tasks.create_task, email.draft_message, meta.get_connection, meta.get_page_posts, meta.get_page_insights, meta.get_page_overview (read-only; require the request to carry an authenticated Meta session).",
         tool_categories=("tasks", "email", "meta"),
+        display_name="Sosi",
     ),
     "strategy_agent": AgentDefinition(
         name="strategy_agent",
@@ -238,6 +246,8 @@ AGENTS: dict[str, AgentDefinition] = {
         ),
         tool_categories=("crm", "tasks", "support"),
         read_only_only=True,
+        display_name="Dexter",
+        gender="male",
     ),
     "design_agent": AgentDefinition(
         name="design_agent",
@@ -269,6 +279,8 @@ AGENTS: dict[str, AgentDefinition] = {
         ),
         tools_available_note="tasks.create_task - create the tracked creative task from the brief.",
         tool_categories=("tasks",),
+        display_name="Happy",
+        gender="female",
     ),
 }
 

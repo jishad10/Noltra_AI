@@ -47,8 +47,20 @@ def test_list_agents():
     client = make_client([])
     response = client.get("/api/v1/agents")
     assert response.status_code == 200
-    names = {a["name"] for a in response.json()}
+    body = response.json()
+    names = {a["name"] for a in body}
     assert names == {"sales_agent", "operations_agent", "support_agent", "marketing_agent", "strategy_agent", "design_agent"}
+    display_names = {a["name"]: a["display_name"] for a in body}
+    assert display_names == {
+        "sales_agent": "Stitch",
+        "operations_agent": "Busy",
+        "support_agent": "Classy",
+        "marketing_agent": "Sosi",
+        "strategy_agent": "Dexter",
+        "design_agent": "Happy",
+    }
+    genders = {a["name"]: a["gender"] for a in body if a["gender"] is not None}
+    assert genders == {"operations_agent": "male", "support_agent": "female", "strategy_agent": "male", "design_agent": "female"}
 
 
 def test_list_tools():

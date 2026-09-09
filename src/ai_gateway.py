@@ -89,6 +89,37 @@ class BackendAIGateway:
         data = await self._request("POST", "/api/v1/ai-actions/proposals", organization_id=organization_id, body=proposal)
         return data if isinstance(data, dict) else {"result": data}
 
+    async def message_context(self, organization_id: str, message_id: str, history_limit: int = 30) -> dict[str, Any]:
+        """Read the bounded conversation supplied by the backend for one user message."""
+        data = await self._request(
+            "GET",
+            f"/api/v1/ai-messages/context/{message_id}",
+            organization_id=organization_id,
+            params={"organizationId": organization_id, "historyLimit": history_limit},
+        )
+        if not isinstance(data, dict):
+            raise AIGatewayError("Backend returned an invalid message context.")
+        return data
+
+    async def store_message_response(self, organization_id: str, response: dict[str, Any]) -> dict[str, Any]:
+        data = await self._request("POST", "/api/v1/ai-messages/responses", organization_id=organization_id, body=response)
+        return data if isinstance(data, dict) else {"result": data}
+
+    async def submit_briefing(self, organization_id: str, briefing: dict[str, Any]) -> dict[str, Any]:
+        data = await self._request("POST", "/api/v1/executive-briefings", organization_id=organization_id, body=briefing)
+        return data if isinstance(data, dict) else {"result": data}
+
+    async def submit_metrics(self, organization_id: str, metrics: list[dict[str, Any]]) -> dict[str, Any]:
+        data = await self._request(
+            "POST", "/api/v1/business-metrics/batch", organization_id=organization_id,
+            body={"organizationId": organization_id, "metrics": metrics},
+        )
+        return data if isinstance(data, dict) else {"result": data}
+
+    async def report_agent_run(self, organization_id: str, event: dict[str, Any]) -> dict[str, Any]:
+        data = await self._request("POST", "/api/v1/agent-runs/events", organization_id=organization_id, body=event)
+        return data if isinstance(data, dict) else {"result": data}
+
     async def report_job_event(self, organization_id: str, job_id: str, event: dict[str, Any]) -> dict[str, Any]:
         data = await self._request(
             "POST",
@@ -99,5 +130,7 @@ class BackendAIGateway:
         return data if isinstance(data, dict) else {"result": data}
 
     async def heartbeat(self, organization_id: str, agent_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        data = await self._request("POST", f"/internal/ai/agents/{agent_id}/heartbeat", organization_id=organization_id, body=payload)
+        # The public AI-service contract owns the stable agent id in the body.
+        payload = {**payload, "organizationId": organization_id, "agentId": agent_id}
+        data = await self._request("POST", "/api/v1/ai-agents/heartbeat", organization_id=organization_id, body=payload)
         return data if isinstance(data, dict) else {"result": data}

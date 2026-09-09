@@ -343,7 +343,9 @@ class AgentRunner:
 
     async def run(self, agent_name: str, task: str, ctx: RequestContext, business_context: str = "") -> AgentResult:
         agent = AGENTS[agent_name]
-        tool_specs = self.registry.openai_tools_for_categories(agent.tool_categories, agent.read_only_only)
+        tool_specs = self.registry.openai_tools_for_categories(
+            agent.tool_categories, agent.read_only_only or ctx.read_only_only
+        )
         tool_ctx = ToolContext(ctx.organization_id, ctx.user_id, agent_name, ctx.request_id, ctx.access_token)
 
         pending: list[PendingConfirmation] = []

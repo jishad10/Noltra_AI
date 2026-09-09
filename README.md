@@ -51,6 +51,23 @@ approval, execution, and audit storage. Agent liveness and run progress may be
 forwarded through `POST /api/v1/ai/agents/{agentId}/heartbeat` and
 `POST /api/v1/ai/jobs/{jobId}/events`.
 
+## Chief-of-Staff chat and briefing integration
+
+The browser UI should call the backend's User APIs for conversations, messages,
+briefing lists, decisions, proposals, metrics, and notifications. The backend
+then invokes these service-authenticated worker endpoints:
+
+| AI worker endpoint | Writes back to the backend |
+| --- | --- |
+| `POST /api/v1/ai/chief-of-staff/reply` | AI message response and Agent Run events |
+| `POST /api/v1/ai/chief-of-staff/briefings` | Executive briefing, AI-derived metrics, and Agent Run events |
+
+Both require `x-ai-actions-secret` and accept only backend-owned IDs and
+periods, never browser text or a user JWT. The chat UI renders stored
+conversation replies, while cards for decisions, action proposals, metrics,
+notifications, and briefing sections are read from backend User APIs. This
+keeps approvals and execution state backend-authoritative.
+
 ## Layout
 
 ```

@@ -295,3 +295,49 @@ class JobEventRequest(BaseModel):
     progress: int = Field(ge=0, le=100)
     summary: str | None = Field(default=None, max_length=2000)
     generated_at: str = Field(alias="generatedAt", min_length=1, max_length=100)
+
+
+# ---------------------------------------------------------------------------
+# Chief-of-staff UI jobs (backend -> AI service)
+# ---------------------------------------------------------------------------
+
+
+class MessageReplyJobRequest(BaseModel):
+    """A backend-owned message to answer.
+
+    The request deliberately contains references only.  The worker fetches the
+    message and its bounded history with its service credential, rather than
+    trusting text, a user id, or a browser token supplied by a client.
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    organization_id: str = Field(alias="organizationId", min_length=1, max_length=200)
+    message_id: str = Field(alias="messageId", min_length=1, max_length=200)
+    response_id: str | None = Field(default=None, alias="responseId", min_length=1, max_length=200)
+    run_id: str | None = Field(default=None, alias="runId", min_length=1, max_length=200)
+    history_limit: int = Field(default=30, alias="historyLimit", ge=1, le=100)
+
+
+class MessageReplyJobOut(BaseModel):
+    response_id: str
+    run_id: str
+    content: str
+    agent: AIAgentRef
+    backend_result: dict[str, Any] = Field(default_factory=dict)
+
+
+class ExecutiveBriefingJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    organization_id: str = Field(alias="organizationId", min_length=1, max_length=200)
+    briefing_id: str = Field(alias="briefingId", min_length=1, max_length=200)
+    type: Literal["DAILY", "TEAM_CHALLENGES", "WEEKLY"]
+    period_start: str = Field(alias="periodStart", min_length=1, max_length=100)
+    period_end: str = Field(alias="periodEnd", min_length=1, max_length=100)
+    run_id: str | None = Field(default=None, alias="runId", min_length=1, max_length=200)
+
+
+class ExecutiveBriefingJobOut(BaseModel):
+    briefing_id: str
+    backend_result: dict[str, Any] = Field(default_factory=dict)

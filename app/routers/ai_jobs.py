@@ -9,17 +9,24 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 
 from src.ai_gateway import AIGatewayError, BackendAIGateway
+from src.briefing import generate_daily_briefing
 from src.call_analysis import RecordingAnalyzer, RecordingAnalysisResult
 from src.types import RequestContext
 
 from ..auth import require_ai_service
 from ..deps import get_llm_client, get_memory, get_registry
+from ..deps import get_orchestrator
 from ..schemas import (
     AISourceRef,
+    AIAgentRef,
     AgentHeartbeatRequest,
     CustomerIntelligenceOut,
+    ExecutiveBriefingJobOut,
+    ExecutiveBriefingJobRequest,
     ExtractedTaskOut,
     JobEventRequest,
+    MessageReplyJobOut,
+    MessageReplyJobRequest,
     PatternDetectionOut,
     ProposalSubmissionOut,
     RecordingAnalysisResponse,
@@ -105,6 +112,41 @@ def _event(payload: SourceAnalysisJobRequest, status: str, progress: int, summar
         "summary": summary,
         "generatedAt": datetime.now().astimezone().isoformat(),
     }
+
+
+def _run_event(organization_id: str, run_id: str, status: str, progress: int, summary: str, *, source: dict[str, str] | None = None) -> dict[str, Any]:
+    """Build the shared-contract run lifecycle event used by chat and briefing jobs."""
+    return {
+        "organizationId": organization_id,
+        "runId": run_id,
+        "agent": {"id": "strategy-agent", "name": "Strategy Agent"},
+        "agentSpecialty": "STRATEGY",
+        "type": "CHAT" if source and source["type"] == "USER_MESSAGE" else "EXECUTIVE_BRIEFING",
+        "status": status,
+        "source": source,
+        "progress": progress,
+        "summary": summary,
+        "occurredAt": datetime.now().astimezone().isoformat(),
+        "metadata": {},
+    }
+
+
+def _message_text(context: dict[str, Any], message_id: str) -> tuple[str, str]:
+    """Accept the contract's current message object plus harmless backend shape variants."""
+    message = context.get("message") or context.get("sourceMessage")
+    if not isinstance(message, dict):
+        messages = context.get("messages") or context.get("history") or []
+        if isinstance(messages, list):
+            message = next((item for item in messages if isinstance(item, dict) and str(item.get("id") or item.get("_id")) == message_id), None)
+    if not isinstance(message, dict) or not isinstance(message.get("content"), str) or not message["content"].strip():
+        raise HTTPException(status_code=422, detail="The backend message context has no user message content.")
+    conversation = context.get("conversation")
+    conversation_id = context.get("conversationId") or message.get("conversationId")
+    if not conversation_id and isinstance(conversation, dict):
+        conversation_id = conversation.get("id") or conversation.get("_id")
+    if not isinstance(conversation_id, str) or not conversation_id:
+        raise HTTPException(status_code=422, detail="The backend message context has no conversation id.")
+    return message["content"].strip(), conversation_id
 
 
 def _task_to_proposal(job: SourceAnalysisJobRequest, task: Any, number: int, timezone: str | None) -> dict[str, Any] | None:
@@ -215,6 +257,117 @@ async def analyze_source_job(
         analysis=_analysis_response(result),
         submitted_proposals=submitted,
     )
+
+
+@router.post(
+    "/chief-of-staff/reply",
+    response_model=MessageReplyJobOut,
+    dependencies=[Depends(require_ai_service)],
+    summary="Generate and persist a reply for a backend-owned chat message",
+)
+async def reply_to_message(
+    payload: MessageReplyJobRequest,
+    orchestrator=Depends(get_orchestrator),
+) -> MessageReplyJobOut:
+    """The chat UI posts messages to the backend; this worker only receives IDs.
+
+    The response is written through `/ai-messages/responses`, so the backend
+    remains the conversation source of truth.  Tool use is read-only here:
+    proposed work must go through the AI Actions approval flow, not direct
+    task/calendar/provider execution.
+    """
+    gateway = _gateway()
+    run_id = payload.run_id or f"chat-{payload.message_id}"
+    response_id = payload.response_id or f"{run_id}-response"
+    try:
+        await gateway.report_agent_run(
+            payload.organization_id,
+            _run_event(payload.organization_id, run_id, "RUNNING", 10, "Reading message context.", source={"type": "USER_MESSAGE", "id": payload.message_id}),
+        )
+        context = await gateway.message_context(payload.organization_id, payload.message_id, payload.history_limit)
+        content, conversation_id = _message_text(context, payload.message_id)
+        result = await orchestrator.handle_user_input(
+            content,
+            RequestContext(payload.organization_id, "ai-service", run_id, read_only_only=True),
+        )
+        stored = await gateway.store_message_response(
+            payload.organization_id,
+            {
+                "organizationId": payload.organization_id,
+                "responseId": response_id,
+                "conversationId": conversation_id,
+                "sourceMessageId": payload.message_id,
+                "runId": run_id,
+                "agent": {"id": "strategy-agent", "name": "Strategy Agent"},
+                "content": result.summary,
+            },
+        )
+        await gateway.report_agent_run(
+            payload.organization_id,
+            _run_event(payload.organization_id, run_id, "COMPLETED", 100, "Reply stored.", source={"type": "USER_MESSAGE", "id": payload.message_id}),
+        )
+    except HTTPException:
+        raise
+    except (AIGatewayError, RuntimeError) as exc:
+        try:
+            await gateway.report_agent_run(
+                payload.organization_id,
+                _run_event(payload.organization_id, run_id, "FAILED", 100, str(exc), source={"type": "USER_MESSAGE", "id": payload.message_id}),
+            )
+        except AIGatewayError:
+            pass
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return MessageReplyJobOut(
+        response_id=response_id, run_id=run_id, content=result.summary,
+        agent=AIAgentRef(id="strategy-agent", name="Strategy Agent"), backend_result=stored,
+    )
+
+
+@router.post(
+    "/chief-of-staff/briefings",
+    response_model=ExecutiveBriefingJobOut,
+    dependencies=[Depends(require_ai_service)],
+    summary="Generate and store a UI-ready executive briefing",
+)
+async def create_executive_briefing(
+    payload: ExecutiveBriefingJobRequest,
+    registry=Depends(get_registry),
+    memory=Depends(get_memory),
+    llm_client=Depends(get_llm_client),
+) -> ExecutiveBriefingJobOut:
+    gateway = _gateway()
+    run_id = payload.run_id or f"briefing-{payload.briefing_id}"
+    try:
+        await gateway.report_agent_run(payload.organization_id, _run_event(payload.organization_id, run_id, "RUNNING", 10, "Generating executive briefing."))
+        briefing = await generate_daily_briefing(payload.organization_id, registry, memory, llm_client)
+        sections = [
+            {"key": "executive_summary", "title": "Executive Summary", "order": 1, "summary": briefing.summary, "items": [], "metrics": []},
+            {"key": "highlights", "title": "Key Updates", "order": 2, "summary": "", "items": [{"title": item["text"], "category": item["category"]} for item in briefing.highlights], "metrics": []},
+            {"key": "recommendations", "title": "Recommended Actions", "order": 3, "summary": "", "items": [{"title": item["text"]} for item in briefing.recommendations], "metrics": briefing.metrics},
+        ]
+        backend_result = await gateway.submit_briefing(payload.organization_id, {
+            "schemaVersion": "1.0", "organizationId": payload.organization_id, "briefingId": payload.briefing_id,
+            "type": payload.type, "status": "READY", "periodStart": payload.period_start, "periodEnd": payload.period_end,
+            "generatedByAgent": {"id": "strategy-agent", "name": "Strategy Agent"},
+            "executiveSummary": briefing.summary, "sections": sections, "evidence": [], "confidence": 0.8,
+        })
+        # These are AI-derived operating signals. Source-system facts (CRM,
+        # calendar, finance) remain owned and posted by their integrations.
+        await gateway.submit_metrics(payload.organization_id, [
+            {
+                "metricId": f"{payload.briefing_id}-metric-{index}", "domain": "ROI",
+                "key": str(metric["label"]).lower().replace(" ", "_"), "label": metric["label"],
+                "value": metric["value"], "unit": "count", "origin": "AI_DERIVED",
+                "sourceType": "EXECUTIVE_BRIEFING", "sourceId": payload.briefing_id,
+                "periodStart": payload.period_start, "periodEnd": payload.period_end, "confidence": 0.8,
+                "generatedByAgent": {"id": "strategy-agent", "name": "Strategy Agent"}, "dimensions": {},
+            }
+            for index, metric in enumerate(briefing.metrics, start=1)
+        ])
+        await gateway.report_agent_run(payload.organization_id, _run_event(payload.organization_id, run_id, "COMPLETED", 100, "Executive briefing stored."))
+    except (AIGatewayError, RuntimeError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return ExecutiveBriefingJobOut(briefing_id=payload.briefing_id, backend_result=backend_result)
 
 
 @router.post("/agents/{agent_id}/heartbeat", dependencies=[Depends(require_ai_service)], summary="Forward an AI agent heartbeat to the backend")

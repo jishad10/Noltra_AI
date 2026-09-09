@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from app.deps import get_llm_client, get_memory, get_registry
+from app.deps import get_llm_client, get_memory, get_orchestrator, get_registry
 from app.main import app
 from src.config import settings
 from src.llm import LLMTurn
@@ -36,6 +36,25 @@ class FakeGateway:
     async def submit_proposal(self, organization_id: str, proposal: dict):
         self.proposals.append(proposal)
         return {"duplicate": False, "id": "proposal-db-id"}
+
+    async def report_agent_run(self, organization_id: str, event: dict):
+        self.events.append((event["runId"], event))
+        return {"accepted": True}
+
+    async def message_context(self, organization_id: str, message_id: str, history_limit: int):
+        return {"conversationId": "conversation-1", "message": {"id": message_id, "content": "What needs attention today?"}}
+
+    async def store_message_response(self, organization_id: str, response: dict):
+        self.response = response
+        return {"id": "response-db-id"}
+
+    async def submit_briefing(self, organization_id: str, briefing: dict):
+        self.briefing = briefing
+        return {"id": "briefing-db-id"}
+
+    async def submit_metrics(self, organization_id: str, metrics: list[dict]):
+        self.metrics = metrics
+        return {"count": len(metrics)}
 
 
 @pytest.fixture(autouse=True)
@@ -109,3 +128,28 @@ def test_analyze_source_job_requires_service_credential():
     client = TestClient(app)
     response = client.post("/api/v1/ai/jobs/analyze-source", json={})
     assert response.status_code in {401, 503}
+
+
+def test_chief_of_staff_reply_reads_backend_context_and_persists_response(monkeypatch):
+    registry = build_default_registry()
+    memory = MemoryStore()
+    llm = ScriptedLLM([LLMTurn(content="Two items need your attention today.", tool_calls=[])])
+    from src.orchestrator import Orchestrator
+
+    app.dependency_overrides[get_registry] = lambda: registry
+    app.dependency_overrides[get_memory] = lambda: memory
+    app.dependency_overrides[get_llm_client] = lambda: llm
+    app.dependency_overrides[get_orchestrator] = lambda: Orchestrator(registry, memory, llm)
+    gateway = FakeGateway()
+    monkeypatch.setattr("app.routers.ai_jobs._gateway", lambda: gateway)
+    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
+
+    response = TestClient(app).post(
+        "/api/v1/ai/chief-of-staff/reply", headers={"x-ai-actions-secret": "gateway-secret"},
+        json={"organizationId": "org-1", "messageId": "message-1"},
+    )
+
+    assert response.status_code == 200
+    assert gateway.response["sourceMessageId"] == "message-1"
+    assert gateway.response["content"] == "Two items need your attention today."
+    assert [event[1]["status"] for event in gateway.events] == ["RUNNING", "COMPLETED"]

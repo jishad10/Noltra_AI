@@ -17,6 +17,9 @@ class RequestContext:
     confirmed_tool_calls: frozenset[str] = frozenset()
     access_token: str | None = None  # bearer JWT from the inbound request, if any
     allowed_agents: frozenset[str] | None = None  # None = every agent allowed (default)
+    # Service-triggered analysis must never execute a task, meeting, CRM, or
+    # provider side effect. It can use read-only tools and return/propose work.
+    read_only_only: bool = False
 
 
 @dataclass

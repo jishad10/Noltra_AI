@@ -11,32 +11,40 @@ from fastapi import APIRouter, Depends, HTTPException
 from src.ai_gateway import AIGatewayError, BackendAIGateway
 from src.briefing import generate_daily_briefing
 from src.call_analysis import RecordingAnalyzer, RecordingAnalysisResult
+from src.llm import LLMClient
 from src.types import RequestContext
 
 from ..auth import require_ai_service
 from ..deps import get_llm_client, get_memory, get_registry
 from ..deps import get_orchestrator
 from ..schemas import (
-    AISourceRef,
+    ActionAgentRef,
     AIAgentRef,
     AgentHeartbeatRequest,
-    CustomerIntelligenceOut,
+    AnalysisSnapshotOut,
+    ClarificationQuestionOut,
+    CustomerIntelligenceSnapshot,
+    ExecutionResultRequest,
     ExecutiveBriefingJobOut,
     ExecutiveBriefingJobRequest,
-    ExtractedTaskOut,
     JobEventRequest,
     MessageReplyJobOut,
     MessageReplyJobRequest,
-    PatternDetectionOut,
-    ProposalSubmissionOut,
-    RecordingAnalysisResponse,
-    SentimentAnalysisOut,
-    SentimentScoreOut,
+    PatternDetectionSnapshot,
+    ProposedActionOut,
+    RefineActionRequest,
+    RefineActionResponse,
+    SentimentAnalysisSnapshot,
+    SentimentScoreOutV2,
     SourceAnalysisJobRequest,
     SourceAnalysisJobResponse,
 )
 
 router = APIRouter(prefix="/api/v1/ai", tags=["ai gateway"])
+
+_ISO_8601_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
+
+REFINE_TOOL_NAME = "resolve_action_clarification"
 
 
 def _gateway() -> BackendAIGateway:
@@ -49,40 +57,16 @@ def _as_prompt_context(context: dict[str, Any]) -> str:
     return json.dumps(safe, ensure_ascii=False, default=str)[:12_000]
 
 
-def _analysis_response(result: RecordingAnalysisResult) -> RecordingAnalysisResponse:
-    return RecordingAnalysisResponse(
-        request_id=result.request_id,
-        agents=result.agents,
-        tasks=[
-            ExtractedTaskOut(
-                name=task.name,
-                type=task.type,
-                agent_name=task.agent_name,
-                tool_name=task.tool_name,
-                required_body=task.required_body,
-                risk_level=task.risk_level,
-            )
-            for task in result.tasks
-        ],
-        sentiment_analysis=SentimentAnalysisOut(
-            score=SentimentScoreOut(
-                positive=result.sentiment_analysis.positive,
-                neutral=result.sentiment_analysis.neutral,
-                negative=result.sentiment_analysis.negative,
-            )
-        ),
-        customer_intelligence=CustomerIntelligenceOut(
-            health_score=result.customer_intelligence.health_score,
-            risk_level=result.customer_intelligence.risk_level,
-        ),
-        pattern_detection=PatternDetectionOut(
-            value_proposition=result.pattern_detection.value_proposition,
-            pricing_objection=result.pattern_detection.pricing_objection,
-            budget_approval=result.pattern_detection.budget_approval,
-            market_trends=result.pattern_detection.market_trends,
-            follow_up_requests=result.pattern_detection.follow_up_requests,
-        ),
-    )
+def _is_strict_iso8601(value: Any) -> bool:
+    """The contract requires strict ISO-8601 datetimes (with an explicit offset or Z);
+    a relative phrase or bare time must never reach a proposal payload."""
+    if not isinstance(value, str) or not _ISO_8601_RE.match(value):
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
 
 
 def _duration_minutes(start: str, end: str) -> int | None:
@@ -95,23 +79,9 @@ def _duration_minutes(start: str, end: str) -> int | None:
         return None
 
 
-def _proposal_id(job_id: str, number: int) -> str:
-    # Retrying a job produces the exact same idempotency key/proposal id.
-    return re.sub(r"[^a-zA-Z0-9._-]", "-", f"{job_id}-proposal-{number}")[:200]
-
-
-def _event(payload: SourceAnalysisJobRequest, status: str, progress: int, summary: str) -> dict[str, Any]:
-    return {
-        "schemaVersion": payload.schema_version,
-        "organizationId": payload.organization_id,
-        "agentId": payload.agent.id,
-        "sourceType": payload.source.type,
-        "sourceId": payload.source.id,
-        "status": status,
-        "progress": progress,
-        "summary": summary,
-        "generatedAt": datetime.now().astimezone().isoformat(),
-    }
+def _action_id(request_id: str, kind: str, number: int) -> str:
+    # Deterministic and stable on retry: the same job/proposal always reproduces the same id.
+    return re.sub(r"[^a-zA-Z0-9._-]", "-", f"{request_id}-{kind}-{number:03d}")[:200]
 
 
 def _run_event(organization_id: str, run_id: str, status: str, progress: int, summary: str, *, source: dict[str, str] | None = None) -> dict[str, Any]:
@@ -149,58 +119,112 @@ def _message_text(context: dict[str, Any], message_id: str) -> tuple[str, str]:
     return message["content"].strip(), conversation_id
 
 
-def _task_to_proposal(job: SourceAnalysisJobRequest, task: Any, number: int, timezone: str | None) -> dict[str, Any] | None:
+def _task_to_action(job: SourceAnalysisJobRequest, task: Any, counters: dict[str, int], timezone: str | None) -> ProposedActionOut | None:
+    """Translate one extracted task into a CREATE_TASK or SCHEDULE_MEETING action.
+    Never fabricates a date: an unresolvable meeting time becomes a clarification
+    question instead of a guess."""
     body = task.required_body
-    action_type: str
-    payload: dict[str, Any]
+    agent = ActionAgentRef(id=job.agent.id, name=job.agent.name, type=job.agent.type)
+    risk_level = task.risk_level.upper() if task.risk_level else None
+
     if task.tool_name == "tasks.create_task":
-        action_type = "CREATE_TASK"
+        due_date = body.get("due_date")
         payload = {
             "title": body["title"],
             "description": body.get("description"),
-            "dueDate": body.get("due_date"),
             "priority": "HIGH" if task.risk_level in {"high", "critical"} else "MEDIUM",
+            "dueDate": due_date if _is_strict_iso8601(due_date) else None,
         }
-    elif task.tool_name == "calendar.create_event":
+        counters["task"] += 1
+        return ProposedActionOut(
+            actionId=_action_id(job.job_id, "task", counters["task"]),
+            actionType="CREATE_TASK",
+            proposedByAgent=agent,
+            payload={key: value for key, value in payload.items() if value is not None},
+            confidence=0.8,
+            riskLevel=risk_level,
+            evidence=[],
+        )
+
+    if task.tool_name == "calendar.create_event":
         # A meeting platform can only be inferred for actual Zoom/Meet sources.
         platform = {"ZOOM_MEETING": "ZOOM", "GOOGLE_MEET": "GOOGLE_MEET"}.get(job.source.type)
-        duration = _duration_minutes(body.get("start_time", ""), body.get("end_time", ""))
-        if not platform or not duration:
+        if not platform:
             return None
-        action_type = "SCHEDULE_MEETING"
+        start_time = body.get("start_time")
+        counters["meeting"] += 1
+        action_id = _action_id(job.job_id, "meeting", counters["meeting"])
         payload = {
             "platform": platform,
             "title": body["title"],
             "agenda": body.get("description"),
-            "startsAt": body["start_time"],
-            "durationMinutes": duration,
             "timezone": body.get("timezone") or timezone or "UTC",
             "invitees": body.get("attendees", []),
             "reminderMinutesBeforeStart": body.get("reminder_minutes_before_start"),
+            "sendBot": True,
         }
-    else:
-        # CRM, email, support and reminder operations are deliberately never
-        # translated: this integration only supports approval-gated task/meeting proposals.
-        return None
+        if _is_strict_iso8601(start_time):
+            duration = _duration_minutes(start_time, body.get("end_time", "")) or 30
+            payload["startsAt"] = start_time
+            payload["durationMinutes"] = duration
+            clarification_questions = None
+        else:
+            # The transcript mentioned a meeting but no exact absolute time could be
+            # computed for it (e.g. it depends on info the caller didn't state) -
+            # ask rather than invent a startsAt.
+            clarification_questions = [
+                ClarificationQuestionOut(
+                    id="meeting-start-time",
+                    field="startsAt",
+                    question="What date and time should this meeting start? Please include a timezone.",
+                    inputType="DATETIME",
+                    required=True,
+                )
+            ]
+        return ProposedActionOut(
+            actionId=action_id,
+            actionType="SCHEDULE_MEETING",
+            proposedByAgent=agent,
+            payload={key: value for key, value in payload.items() if value is not None},
+            confidence=0.88 if clarification_questions is None else 0.5,
+            riskLevel=risk_level,
+            evidence=[],
+            clarificationQuestions=clarification_questions,
+        )
 
-    return {
-        "schemaVersion": job.schema_version,
-        "organizationId": job.organization_id,
-        "proposalId": _proposal_id(job.job_id, number),
-        "actionType": action_type,
-        "proposedByAgent": {"id": job.agent.id, "name": job.agent.name},
-        "source": {"type": job.source.type, "id": job.source.id},
-        "payload": {key: value for key, value in payload.items() if value is not None},
-        "confidence": 0.8,
-        "evidence": [],
-    }
+    # CRM, email, support and reminder operations are deliberately never translated:
+    # this MVP only emits approval-gated CREATE_TASK/SCHEDULE_MEETING actions.
+    return None
+
+
+def _analysis_snapshot(result: RecordingAnalysisResult) -> AnalysisSnapshotOut:
+    return AnalysisSnapshotOut(
+        sentimentAnalysis=SentimentAnalysisSnapshot(
+            score=SentimentScoreOutV2(
+                positive=result.sentiment_analysis.positive,
+                neutral=result.sentiment_analysis.neutral,
+                negative=result.sentiment_analysis.negative,
+            )
+        ),
+        customerIntelligence=CustomerIntelligenceSnapshot(
+            healthScore=result.customer_intelligence.health_score,
+            riskLevel=result.customer_intelligence.risk_level.upper(),
+        ),
+        patternDetection=PatternDetectionSnapshot(
+            valueProposition=result.pattern_detection.value_proposition,
+            pricingObjection=result.pattern_detection.pricing_objection,
+            budgetApproval=result.pattern_detection.budget_approval,
+            marketTrends=result.pattern_detection.market_trends,
+            followUpRequests=result.pattern_detection.follow_up_requests,
+        ),
+    )
 
 
 @router.post(
     "/jobs/analyze-source",
     response_model=SourceAnalysisJobResponse,
     dependencies=[Depends(require_ai_service)],
-    summary="Analyze a backend-owned call or meeting and submit approval-gated proposals",
+    summary="Analyze inline call/meeting context and return approval-gated action proposals",
 )
 async def analyze_source_job(
     payload: SourceAnalysisJobRequest,
@@ -208,55 +232,201 @@ async def analyze_source_job(
     memory=Depends(get_memory),
     llm_client=Depends(get_llm_client),
 ) -> SourceAnalysisJobResponse:
-    gateway = _gateway()
-    try:
-        await gateway.report_job_event(
-            payload.organization_id,
-            payload.job_id,
-            _event(payload, "RUNNING", 5, "Fetching approved AI context."),
-        )
-        source_context, organization_context = await gateway.source_context(
-            payload.organization_id, payload.source.type, payload.source.id
-        ), await gateway.organization_context(payload.organization_id)
-        transcript = (source_context.get("transcript") or {}).get("text")
-        if not isinstance(transcript, str) or not transcript.strip():
-            raise HTTPException(status_code=422, detail="The backend source context has no completed transcript.")
+    """Pure analysis: reads `context` inline and returns JSON only. This never calls
+    back into the Main Backend - no job-event, proposal, or write callback is made."""
+    transcript = payload.context.transcript.text
+    if not transcript.strip():
+        raise HTTPException(status_code=422, detail="The supplied context has no transcript text.")
 
-        participants = [item.get("name") for item in source_context.get("participants", []) if isinstance(item, dict) and item.get("name")]
-        analyzer = RecordingAnalyzer(registry, llm_client, memory)
+    organization = payload.context.organization
+    meeting = payload.context.meeting
+    participants = (meeting.participants if meeting else None) or []
+    timezone = organization.timezone if organization else None
+    business_context = _as_prompt_context(organization.model_dump(by_alias=True, exclude_none=True)) if organization else ""
+
+    analyzer = RecordingAnalyzer(registry, llm_client, memory)
+    try:
         result = await analyzer.analyze(
             transcript,
             payload.source.type,
             RequestContext(payload.organization_id, "ai-service", str(uuid.uuid4())),
             participants=participants,
-            occurred_at=source_context.get("startedAt"),
-            business_context=_as_prompt_context(organization_context),
+            occurred_at=payload.context.occurred_at,
+            business_context=business_context,
         )
-        submitted: list[ProposalSubmissionOut] = []
-        timezone = organization_context.get("timezone") if isinstance(organization_context.get("timezone"), str) else None
-        for number, task in enumerate(result.tasks, start=1):
-            proposal = _task_to_proposal(payload, task, number, timezone)
-            if proposal is None:
-                continue
-            backend_result = await gateway.submit_proposal(payload.organization_id, proposal)
-            submitted.append(ProposalSubmissionOut(proposal_id=proposal["proposalId"], action_type=proposal["actionType"], backend_result=backend_result))
-        await gateway.report_job_event(
-            payload.organization_id,
-            payload.job_id,
-            _event(payload, "COMPLETED", 100, f"Submitted {len(submitted)} approval-gated proposal(s)."),
-        )
-    except HTTPException:
-        raise
-    except (AIGatewayError, RuntimeError) as exc:
+    except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+    counters = {"task": 0, "meeting": 0}
+    actions = [action for task in result.tasks if (action := _task_to_action(payload, task, counters, timezone)) is not None]
+
     return SourceAnalysisJobResponse(
-        job_id=payload.job_id,
-        organization_id=payload.organization_id,
-        source=AISourceRef(type=payload.source.type, id=payload.source.id),
-        analysis=_analysis_response(result),
-        submitted_proposals=submitted,
+        requestId=payload.job_id,
+        source=payload.source,
+        actions=actions,
+        analysis=_analysis_snapshot(result),
     )
+
+
+def _build_refine_tool_spec() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": REFINE_TOOL_NAME,
+            "description": (
+                "Resolve pending clarification answers into action payload fields. Only fill in "
+                "a field you can determine with certainty from the given answers; never invent a "
+                "date, time, or timezone that was not actually stated."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "payload_updates": {
+                        "type": "object",
+                        "description": "Fields to merge into the action payload. Any date/time value must be a strict ISO-8601 timestamp with an offset or Z.",
+                    },
+                    "resolved": {
+                        "type": "boolean",
+                        "description": "True only if every previously missing required field for this action type is now filled in payload_updates.",
+                    },
+                    "clarification_questions": {
+                        "type": "array",
+                        "description": "Remaining questions to ask if the action is not fully resolved yet.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "field": {"type": "string"},
+                                "question": {"type": "string"},
+                                "inputType": {"type": "string", "enum": ["TEXT", "DATE", "TIME", "DATETIME", "CHOICE", "NUMBER"]},
+                                "required": {"type": "boolean"},
+                            },
+                            "required": ["id", "field", "question", "inputType", "required"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["payload_updates", "resolved", "clarification_questions"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "CREATE_TASK": ("title",),
+    "SCHEDULE_MEETING": ("platform", "title", "startsAt", "timezone"),
+}
+_DATETIME_FIELDS = {"startsAt", "dueDate"}
+
+
+async def _resolve_clarification(llm_client: LLMClient, proposal, clarification) -> tuple[dict[str, Any], bool, list[ClarificationQuestionOut]]:
+    answers = {**proposal.clarification_answers, clarification.question_id: clarification.answer}
+    system = (
+        "You resolve outstanding clarification questions for a proposed "
+        f"{proposal.action_type} action so it can be finalized. Never fabricate a date, "
+        "time, or timezone the user did not actually state; ask a follow-up question "
+        "for anything still missing or ambiguous instead."
+    )
+    user_message = json.dumps(
+        {
+            "actionType": proposal.action_type,
+            "currentPayload": proposal.payload,
+            "outstandingQuestions": [q.model_dump(by_alias=True) for q in proposal.clarification_questions],
+            "answers": answers,
+        },
+        ensure_ascii=False,
+    )
+    turn = await llm_client.complete(
+        system=system,
+        messages=[{"role": "user", "content": user_message}],
+        tools=[_build_refine_tool_spec()],
+        force_tool=REFINE_TOOL_NAME,
+    )
+    if not turn.tool_calls:
+        raise HTTPException(status_code=502, detail="The model did not return a clarification resolution.")
+
+    args = turn.tool_calls[0].arguments
+    updates = args.get("payload_updates") or {}
+    # A date/time field that isn't strict ISO-8601 is dropped rather than trusted -
+    # this is the one place a hallucinated date could otherwise slip into a payload.
+    for field in _DATETIME_FIELDS:
+        if field in updates and not _is_strict_iso8601(updates[field]):
+            updates.pop(field)
+
+    merged_payload = {**proposal.payload, **{k: v for k, v in updates.items() if v is not None}}
+    if proposal.action_type == "SCHEDULE_MEETING":
+        # These have safe defaults, so a missing value here should never block on a
+        # clarification question - only fields with no sane default do that below.
+        merged_payload.setdefault("durationMinutes", 30)
+        merged_payload.setdefault("invitees", [])
+        merged_payload.setdefault("sendBot", True)
+
+    required = _REQUIRED_FIELDS.get(proposal.action_type, ())
+    still_missing = [field for field in required if not merged_payload.get(field)]
+
+    follow_ups: list[ClarificationQuestionOut] = []
+    for raw in args.get("clarification_questions") or []:
+        if not isinstance(raw, dict) or not raw.get("id"):
+            continue
+        try:
+            follow_ups.append(ClarificationQuestionOut(**raw))
+        except (TypeError, ValueError):
+            continue  # malformed model output for one question shouldn't fail the whole request
+    if still_missing and not follow_ups:
+        # The model claimed resolution but a required field is still absent - ask
+        # explicitly rather than silently finalizing an incomplete payload.
+        follow_ups = [
+            ClarificationQuestionOut(id=f"missing-{field}", field=field, question=f"What is the {field} for this {proposal.action_type.lower().replace('_', ' ')}?", inputType="TEXT", required=True)
+            for field in still_missing
+        ]
+
+    resolved = bool(args.get("resolved")) and not follow_ups and not still_missing
+    return merged_payload, resolved, follow_ups
+
+
+@router.post(
+    "/actions/refine",
+    response_model=RefineActionResponse,
+    dependencies=[Depends(require_ai_service)],
+    summary="Resolve a clarification answer into a proposal's action payload",
+)
+async def refine_action(
+    payload: RefineActionRequest,
+    llm_client=Depends(get_llm_client),
+) -> RefineActionResponse:
+    """Stateless: everything needed to resolve the answer must be present in this
+    request's `proposal` (payload + accumulated clarificationAnswers). Preserves the
+    original actionId/actionType and never calls back into the Main Backend."""
+    proposal = payload.proposal
+    action_id = proposal.action_id or _action_id(proposal.request_id, "task" if proposal.action_type == "CREATE_TASK" else "meeting", 1)
+
+    try:
+        merged_payload, resolved, follow_ups = await _resolve_clarification(llm_client, proposal, payload.clarification)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    action = ProposedActionOut(
+        actionId=action_id,
+        actionType=proposal.action_type,
+        proposedByAgent=proposal.proposed_by_agent,
+        payload=merged_payload,
+        confidence=0.91 if resolved else 0.5,
+        evidence=[],
+        clarificationQuestions=follow_ups or None,
+    )
+    return RefineActionResponse(action=action)
+
+
+@router.post(
+    "/actions/execution-results",
+    dependencies=[Depends(require_ai_service)],
+    summary="Optional: accept execution-result feedback for a previously proposed action",
+)
+async def record_execution_result(payload: ExecutionResultRequest) -> dict[str, Any]:
+    """Not yet called by Main Backend. This MVP has no execution-result store; the AI
+    service only acknowledges receipt so the route contract is stable in advance."""
+    return {"received": True, "requestId": payload.request_id, "actionId": payload.action_id}
 
 
 @router.post(

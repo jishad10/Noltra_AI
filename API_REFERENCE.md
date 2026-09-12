@@ -36,9 +36,11 @@ tool runs).
 | GET | `/health` | Service health check |
 | POST | `/api/v1/chat` | Talk to the AI Chief of Staff (main entry point) |
 | POST | `/api/v1/recordings/analyze` | Analyze a call/Zoom/meeting transcript (analysis only - see below) |
-| POST | `/api/v1/ai/jobs/analyze-source` | Service-authenticated source analysis using backend-owned context; submits only pending Task/Meeting proposals |
-| POST | `/api/v1/ai/agents/{agentId}/heartbeat` | Forward an AI agent heartbeat to the backend internal gateway |
-| POST | `/api/v1/ai/jobs/{jobId}/events` | Forward validated AI job progress to the backend internal gateway |
+| POST | `/api/v1/ai/jobs/analyze-source` | Service-authenticated, stateless analysis of inline call/meeting context; returns `requestId`/`actions`/`analysis` JSON only |
+| POST | `/api/v1/ai/actions/refine` | Resolve one clarification answer into an action's payload, preserving its `actionId`/`actionType` |
+| POST | `/api/v1/ai/actions/execution-results` | Optional, not yet called by Main Backend; acknowledges execution-result feedback |
+| POST | `/api/v1/ai/agents/{agentId}/heartbeat` | Forward an AI agent heartbeat to the backend internal gateway (optional observability, not consumed by Main Backend) |
+| POST | `/api/v1/ai/jobs/{jobId}/events` | Forward validated AI job progress to the backend internal gateway (optional observability, not consumed by Main Backend) |
 | GET | `/api/v1/agents` | List specialized agents |
 | POST | `/api/v1/agents/{agent_name}/run` | Run one agent directly (bypasses the orchestrator) |
 | GET | `/api/v1/tools` | List every registered tool |
@@ -52,31 +54,38 @@ tool runs).
 
 ## AI gateway job workflow
 
-The three `/api/v1/ai/*` routes require:
+Every `/api/v1/ai/*` route requires:
 
 ```http
 x-ai-actions-secret: <AI_ACTIONS_SHARED_SECRET>
 ```
 
-They are for trusted backend-to-AI traffic, not browser clients. The source
-analysis route reads the source and organization through the backend's
-read-only `/internal/ai` gateway, runs the model, then submits only idempotent
-`CREATE_TASK` or `SCHEDULE_MEETING` proposals to the backend. It does not call
-any side-effect endpoint.
+They are for trusted backend-to-AI traffic, not browser clients. `analyze-source`
+and `actions/refine` are both pure, stateless JSON-in/JSON-out calls: the backend
+sends all the context they need inline in the request body, and neither route ever
+calls back into the backend to fetch data or to submit a proposal, task, meeting, or
+job event - see `AI_SERVICE_ROUTES_API.md` for the full request/response shape of
+both. Only `CREATE_TASK` and `SCHEDULE_MEETING` actions are ever returned.
 
 ```json
+// analyze-source (abridged - see AI_SERVICE_ROUTES_API.md for the full context shape)
 {
   "schemaVersion": "1.0",
-  "jobId": "job-123",
+  "jobId": "source-zoom_meeting-meeting-123",
   "organizationId": "org-123",
-  "agent": {"id": "operations-agent", "name": "Operations Agent"},
-  "source": {"type": "ZOOM_MEETING", "id": "meeting-123"}
+  "agent": {"id": "operations-agent", "name": "Operations Agent", "type": "OPERATIONS"},
+  "source": {"type": "ZOOM_MEETING", "id": "meeting-123"},
+  "context": {
+    "organization": {"timezone": "Asia/Dhaka"},
+    "transcript": {"text": "..."}
+  }
 }
 ```
 
-The backend must provide `GET /internal/ai/sources/{sourceType}/{sourceId}/context`
-and `GET /internal/ai/organizations/{organizationId}/context`; it owns all raw
-data, signed media URLs, approval records, and external execution.
+The backend owns all raw data, signed media URLs, approval records, and external
+execution - approving a proposal is the only thing that creates a Task or Meeting.
+`/api/v1/ai/agents/{agentId}/heartbeat` and `/api/v1/ai/jobs/{jobId}/events` remain
+available for optional observability but are not currently consumed by Main Backend.
 
 ---
 

@@ -239,38 +239,222 @@ class AISourceRef(BaseModel):
     id: str = Field(min_length=1, max_length=200)
 
 
+AgentCategory = Literal["SALES", "OPERATIONS", "SUPPORT", "MARKETING", "STRATEGY", "DESIGN", "CUSTOM"]
+ActionType = Literal["CREATE_TASK", "SCHEDULE_MEETING"]
+
+
+class ActionAgentRef(BaseModel):
+    """The agent identity carried on every proposed action, matching the Main Backend
+    proposal schema (`id`, `name`, `type`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=200)
+    name: str = Field(min_length=1, max_length=200)
+    type: AgentCategory
+
+
+class TranscriptContextIn(BaseModel):
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    text: str = Field(min_length=1)
+    segments: list[Any] = Field(default_factory=list)
+    word_count: int | None = Field(default=None, alias="wordCount")
+    language_code: str | None = Field(default=None, alias="languageCode")
+
+
+class MeetingContextIn(BaseModel):
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    platform: str | None = None
+    participants: list[str] = Field(default_factory=list)
+    transcript_available: bool | None = Field(default=None, alias="transcriptAvailable")
+
+
+class OrganizationContextIn(BaseModel):
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    organization_id: str | None = Field(default=None, alias="organizationId")
+    name: str | None = None
+    timezone: str | None = None
+    language: str | None = None
+    industry: str | None = None
+    business_size: str | None = Field(default=None, alias="businessSize")
+    business_hours: dict[str, Any] = Field(default_factory=dict, alias="businessHours")
+
+
+class AnalysisContextIn(BaseModel):
+    """Bounded context Main Backend prepares inline. The AI service must analyze this
+    directly instead of calling back for source or organization data."""
+
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    organization_id: str | None = Field(default=None, alias="organizationId")
+    source: AISourceRef | None = None
+    occurred_at: str | None = Field(default=None, alias="occurredAt")
+    organization: OrganizationContextIn | None = None
+    meeting: MeetingContextIn | None = None
+    transcript: TranscriptContextIn
+
+
 class SourceAnalysisJobRequest(BaseModel):
-    """Work item sent by the backend after it has created an AI job.
+    """The analyze-source request body. Transcript/organization data arrives inline in
+    `context`; the AI service must not call back to the backend to fetch it."""
 
-    The client intentionally submits source references only: transcript/audio and
-    organization data are retrieved from the backend's internal read-only API.
-    """
-
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     schema_version: str = Field(default="1.0", alias="schemaVersion", min_length=1, max_length=20)
     job_id: str = Field(alias="jobId", min_length=1, max_length=200)
+    idempotency_key: str | None = Field(default=None, alias="idempotencyKey", max_length=200)
     organization_id: str = Field(alias="organizationId", min_length=1, max_length=200)
-    agent: AIAgentRef
+    agent: ActionAgentRef
     source: AISourceRef
+    context: AnalysisContextIn
     generated_at: str | None = Field(default=None, alias="generatedAt")
-    idempotency_key: str | None = Field(default=None, alias="idempotencyKey", min_length=1, max_length=200)
 
 
-class ProposalSubmissionOut(BaseModel):
-    proposal_id: str
-    action_type: Literal["CREATE_TASK", "SCHEDULE_MEETING"]
-    backend_result: dict[str, Any] = Field(default_factory=dict)
+class EvidenceItemOut(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    text: str
+    speaker: str | None = None
+    start_time_seconds: float | None = Field(default=None, alias="startTimeSeconds")
+    end_time_seconds: float | None = Field(default=None, alias="endTimeSeconds")
+
+
+class ClarificationQuestionOut(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    field: str
+    question: str
+    input_type: str = Field(default="TEXT", alias="inputType")
+    required: bool = True
+
+
+class ProposedActionOut(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    action_id: str = Field(alias="actionId", max_length=200)
+    action_type: ActionType = Field(alias="actionType")
+    proposed_by_agent: ActionAgentRef = Field(alias="proposedByAgent")
+    payload: dict[str, Any]
+    confidence: float = Field(ge=0, le=1)
+    risk_level: str | None = Field(default=None, alias="riskLevel")
+    evidence: list[EvidenceItemOut] = Field(default_factory=list)
+    clarification_questions: list[ClarificationQuestionOut] | None = Field(default=None, alias="clarificationQuestions")
+
+
+class SentimentScoreOutV2(BaseModel):
+    positive: float
+    neutral: float
+    negative: float
+
+
+class SentimentAnalysisSnapshot(BaseModel):
+    score: SentimentScoreOutV2
+
+
+class CustomerIntelligenceSnapshot(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    health_score: float = Field(alias="healthScore")
+    risk_level: str = Field(alias="riskLevel")
+
+
+class PatternDetectionSnapshot(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    value_proposition: float = Field(alias="valueProposition")
+    pricing_objection: float = Field(alias="pricingObjection")
+    budget_approval: float = Field(alias="budgetApproval")
+    market_trends: float = Field(alias="marketTrends")
+    follow_up_requests: float = Field(alias="followUpRequests")
+
+
+class AnalysisSnapshotOut(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    sentiment_analysis: SentimentAnalysisSnapshot = Field(alias="sentimentAnalysis")
+    customer_intelligence: CustomerIntelligenceSnapshot = Field(alias="customerIntelligence")
+    pattern_detection: PatternDetectionSnapshot = Field(alias="patternDetection")
 
 
 class SourceAnalysisJobResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(populate_by_name=True)
 
-    job_id: str
-    organization_id: str
+    request_id: str = Field(alias="requestId", max_length=200)
     source: AISourceRef
-    analysis: RecordingAnalysisResponse
-    submitted_proposals: list[ProposalSubmissionOut] = Field(default_factory=list)
+    actions: list[ProposedActionOut]
+    analysis: AnalysisSnapshotOut
+
+
+# ---------------------------------------------------------------------------
+# /ai/actions/refine
+# ---------------------------------------------------------------------------
+
+
+class RefineProposalIn(BaseModel):
+    """The Main Backend proposal being refined. `actionId` is optional because the
+    shared contract's own example omits it; when absent the AI service reconstructs
+    the original deterministic id from `requestId` and `actionType`."""
+
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    id: str | None = None
+    action_id: str | None = Field(default=None, alias="actionId", max_length=200)
+    request_id: str = Field(alias="requestId", min_length=1, max_length=200)
+    action_type: ActionType = Field(alias="actionType")
+    proposed_by_agent: ActionAgentRef = Field(alias="proposedByAgent")
+    source: AISourceRef | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+    clarification_questions: list[ClarificationQuestionOut] = Field(default_factory=list, alias="clarificationQuestions")
+    clarification_answers: dict[str, str] = Field(default_factory=dict, alias="clarificationAnswers")
+
+
+class ClarificationAnswerIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    question_id: str = Field(alias="questionId", min_length=1, max_length=200)
+    answer: str = Field(min_length=1, max_length=2000)
+
+
+class RefineActionRequest(BaseModel):
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    request_id: str = Field(alias="requestId", min_length=1, max_length=200)
+    proposal: RefineProposalIn
+    clarification: ClarificationAnswerIn
+
+
+class RefineActionResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    action: ProposedActionOut
+
+
+# ---------------------------------------------------------------------------
+# /ai/actions/execution-results (optional, not yet called by Main Backend)
+# ---------------------------------------------------------------------------
+
+
+class ExecutionTargetIn(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    type: Literal["TASK", "MEETING"]
+    id: str
+
+
+class ExecutionResultRequest(BaseModel):
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    request_id: str = Field(alias="requestId", min_length=1, max_length=200)
+    proposal_id: str | None = Field(default=None, alias="proposalId", max_length=200)
+    action_id: str = Field(alias="actionId", min_length=1, max_length=200)
+    status: Literal["EXECUTED", "FAILED"]
+    target: ExecutionTargetIn | None = None
+    executed_at: str | None = Field(default=None, alias="executedAt")
+    error: str | None = None
 
 
 class AgentHeartbeatRequest(BaseModel):

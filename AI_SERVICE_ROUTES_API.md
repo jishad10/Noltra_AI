@@ -127,6 +127,10 @@ Errors: `404` unknown agent, `403` path agent excluded by `allowed_agents`,
 
 ## Recording analysis
 
+Kept only for manual/debug analysis; Main Backend does not call this route (it calls
+`/api/v1/ai/jobs/analyze-source` below instead, whose `tasks`/`analysis.*` legacy
+shape this route still returns has been converted there to `actions`/camelCase).
+
 ### `POST /api/v1/recordings/analyze`
 
 ```json
@@ -277,33 +281,132 @@ All routes below require `x-ai-actions-secret`.
 
 ### `POST /api/v1/ai/jobs/analyze-source`
 
+Pure analysis: reads `context` inline and returns raw JSON only. This route never
+calls back into the Main Backend - no job-event, proposal, or write callback is made.
+
 ```json
 // request
 {
   "schemaVersion": "1.0",
-  "jobId": "job-1",
+  "jobId": "source-zoom_meeting-meeting-1",
+  "idempotencyKey": "source-zoom_meeting-meeting-1",
   "organizationId": "org-1",
-  "agent": { "id": "operations-agent", "name": "Operations Agent" },
+  "agent": { "id": "operations-agent", "name": "Operations Agent", "type": "OPERATIONS" },
   "source": { "type": "ZOOM_MEETING", "id": "meeting-1" },
-  "generatedAt": "2026-09-09T10:00:00Z",
-  "idempotencyKey": "job-1"
+  "context": {
+    "organizationId": "org-1",
+    "source": { "type": "ZOOM_MEETING", "id": "meeting-1" },
+    "occurredAt": "2026-09-10T09:30:00.000Z",
+    "organization": { "organizationId": "org-1", "name": "Example Ltd.", "timezone": "Asia/Dhaka" },
+    "meeting": { "platform": "ZOOM", "participants": ["Customer", "Account Executive"], "transcriptAvailable": true },
+    "transcript": { "text": "Customer: Please send the revised proposal tomorrow.", "segments": [], "wordCount": 8 }
+  },
+  "generatedAt": "2026-09-10T10:00:00.000Z"
 }
 
 // response
 {
-  "job_id": "job-1",
-  "organization_id": "org-1",
+  "requestId": "source-zoom_meeting-meeting-1",
   "source": { "type": "ZOOM_MEETING", "id": "meeting-1" },
-  "analysis": { "request_id": "uuid", "agents": [], "tasks": [],
-    "sentiment_analysis": { "score": { "positive": 0, "neutral": 0, "negative": 0 } },
-    "customer_intelligence": { "health_score": 0, "risk_level": "low" },
-    "pattern_detection": { "value_proposition": 0, "pricing_objection": 0, "budget_approval": 0, "market_trends": 0, "follow_up_requests": 0 } },
-  "submitted_proposals": [{ "proposal_id": "job-1-proposal-1", "action_type": "CREATE_TASK", "backend_result": {} }]
+  "actions": [
+    {
+      "actionId": "source-zoom_meeting-meeting-1-task-001",
+      "actionType": "CREATE_TASK",
+      "proposedByAgent": { "id": "operations-agent", "name": "Operations Agent", "type": "OPERATIONS" },
+      "payload": { "title": "Send revised proposal", "priority": "MEDIUM" },
+      "confidence": 0.8,
+      "riskLevel": null,
+      "evidence": []
+    }
+  ],
+  "analysis": {
+    "sentimentAnalysis": { "score": { "positive": 40, "neutral": 50, "negative": 10 } },
+    "customerIntelligence": { "healthScore": 80, "riskLevel": "LOW" },
+    "patternDetection": { "valueProposition": 0, "pricingObjection": 0, "budgetApproval": 0, "marketTrends": 0, "followUpRequests": 80 }
+  }
 }
 ```
 
-`source.type`: `CALL_AUDIO`, `CALL_TRANSCRIPT`, `ZOOM_MEETING`,
-`GOOGLE_MEET`, or `CHAT_MESSAGE`.
+`source.type`: `CALL_AUDIO`, `CALL_TRANSCRIPT`, `ZOOM_MEETING`, or `GOOGLE_MEET`.
+`context` is bounded data prepared by Main Backend; this service uses it directly and
+never calls back for source or organization context. Only `CREATE_TASK` and
+`SCHEDULE_MEETING` actions are emitted. `actionId` is deterministic:
+`{jobId}-task-{seq}` / `{jobId}-meeting-{seq}`, zero-padded to 3 digits, stable on
+retry. A `SCHEDULE_MEETING` action whose start time could not be computed as a
+strict ISO-8601 timestamp is returned with `clarificationQuestions` instead of a
+guessed `startsAt`; `CREATE_TASK.dueDate` is simply omitted when ambiguous, since it
+is optional.
+
+### `POST /api/v1/ai/actions/refine`
+
+Resolves one clarification answer into an action's payload. Preserves the original
+`actionId`/`actionType`. May return another `clarificationQuestions` list if the
+answer is still incomplete - this endpoint is stateless, so every fact needed to
+resolve the answer must be present in `proposal` (its `payload`, `clarificationQuestions`,
+and accumulated `clarificationAnswers`); it never calls back into the Main Backend.
+
+```json
+// request
+{
+  "requestId": "source-zoom_meeting-meeting-1",
+  "proposal": {
+    "id": "66dd9bdfa847ea856c7b41d2",
+    "requestId": "source-zoom_meeting-meeting-1",
+    "actionType": "SCHEDULE_MEETING",
+    "proposedByAgent": { "id": "operations-agent", "name": "Layla", "type": "OPERATIONS" },
+    "source": { "type": "ZOOM_MEETING", "id": "meeting-1" },
+    "payload": { "platform": "ZOOM", "title": "Project follow-up meeting", "timezone": "Asia/Dhaka" },
+    "clarificationQuestions": [
+      { "id": "meeting-start-time", "field": "startsAt", "question": "What time should the meeting start?", "inputType": "TIME", "required": true }
+    ],
+    "clarificationAnswers": {}
+  },
+  "clarification": { "questionId": "meeting-start-time", "answer": "September 15, 2026 at 3:00 PM Asia/Dhaka" }
+}
+
+// response
+{
+  "action": {
+    "actionId": "source-zoom_meeting-meeting-1-meeting-001",
+    "actionType": "SCHEDULE_MEETING",
+    "proposedByAgent": { "id": "operations-agent", "name": "Layla", "type": "OPERATIONS" },
+    "payload": {
+      "platform": "ZOOM", "title": "Project follow-up meeting", "startsAt": "2026-09-15T15:00:00.000Z",
+      "durationMinutes": 30, "timezone": "Asia/Dhaka", "invitees": [], "sendBot": true
+    },
+    "confidence": 0.91,
+    "evidence": []
+  }
+}
+```
+
+`proposal.actionId` is optional; when the Main Backend omits it, this service
+reconstructs the original deterministic id from `requestId` + `actionType`
+(sequence 1). Because this endpoint never re-fetches transcript/date context, an
+answer that supplies only a time (e.g. `"3:00 PM"`, with no date) is returned as a
+new `clarificationQuestions` entry asking for the date, rather than guessing one -
+see `MAIN_BACKEND_CHANGES.md` for the implication this has for what Main Backend
+should send back on a second round-trip.
+
+### `POST /api/v1/ai/actions/execution-results` (optional, not yet called by Main Backend)
+
+Accepted for forward compatibility only; this service has no execution-result store
+in this MVP and simply acknowledges receipt.
+
+```json
+// request
+{
+  "requestId": "source-zoom_meeting-meeting-1",
+  "proposalId": "66dd9bdfa847ea856c7b41d2",
+  "actionId": "source-zoom_meeting-meeting-1-task-001",
+  "status": "EXECUTED",
+  "target": { "type": "TASK", "id": "66ee9bdfa847ea856c7b41d2" },
+  "executedAt": "2026-09-10T10:30:00.000Z"
+}
+
+// response
+{ "received": true, "requestId": "source-zoom_meeting-meeting-1", "actionId": "source-zoom_meeting-meeting-1-task-001" }
+```
 
 ### `POST /api/v1/ai/chief-of-staff/reply`
 

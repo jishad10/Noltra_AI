@@ -111,6 +111,15 @@ TASK EXTRACTION RULES
   (e.g. a stalled deal, an unresolved complaint, a churn signal) - omit it otherwise.
 - If nothing concrete was discussed, return an empty tasks list rather than inventing one.
 
+DATE AND TIME RULES
+- Every `start_time`, `end_time`, and `due_date` value you output must be an absolute,
+  strict ISO-8601 timestamp with a timezone offset or `Z` (e.g. "2026-09-15T15:00:00Z").
+  Compute it from the "Occurred at" reference time below and the organization's
+  timezone in the business context. Never output a relative phrase such as "tomorrow",
+  "next week", or a bare time such as "3 PM".
+- If you cannot determine an exact absolute date/time for a field with certainty, omit
+  that field entirely rather than guessing. A human will be asked to clarify it instead.
+
 TOOLS AVAILABLE (tool_name (category): description. Fields. Required.)
 {_tool_catalog_text(tools)}
 

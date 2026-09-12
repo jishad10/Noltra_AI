@@ -30,26 +30,25 @@ Tests never call the real OpenAI API - a `ScriptedLLM` test double
 
 ## Backend AI gateway integration
 
-Set `AI_ACTIONS_SHARED_SECRET` to the same service-to-service secret used by
-the backend. The AI service exposes `POST /api/v1/ai/jobs/analyze-source` for
-backend-created call/meeting jobs. It accepts only a job, organization, agent,
-and source reference; it does not accept a transcript, user JWT, or provider
-credential.
+Set `AI_ACTIONS_SHARED_SECRET` to the same service-to-service secret the backend
+sends as `x-ai-actions-secret`. `POST /api/v1/ai/jobs/analyze-source` is a pure,
+stateless analysis call: the backend sends the job/agent/source reference plus
+bounded `context` (organization, meeting, and transcript data) inline in the
+request body, and the AI service returns `requestId`, `source`, `actions`, and
+`analysis` as raw JSON in the same response - it never fetches source or
+organization data itself, and it never calls back into the backend to submit a
+proposal, task, meeting, or job event. `POST /api/v1/ai/actions/refine` is the
+same shape of stateless call for resolving one clarification answer into an
+action's payload.
 
-For a job, the service reads only these backend-owned endpoints using that
-secret and `x-organization-id`:
-
-- `GET /internal/ai/sources/{sourceType}/{sourceId}/context`
-- `GET /internal/ai/organizations/{organizationId}/context`
-- `POST /internal/ai/jobs/{jobId}/events`
-- `POST /api/v1/ai-actions/proposals`
-
-The returned analysis is converted only into `CREATE_TASK` and
-`SCHEDULE_MEETING` proposals. It never calls task, calendar, CRM, email, or
-meeting-creation endpoints. The backend remains responsible for validation,
-approval, execution, and audit storage. Agent liveness and run progress may be
-forwarded through `POST /api/v1/ai/agents/{agentId}/heartbeat` and
-`POST /api/v1/ai/jobs/{jobId}/events`.
+Returned actions are only ever `CREATE_TASK` or `SCHEDULE_MEETING`. This service
+never calls task, calendar, CRM, email, or meeting-creation endpoints itself -
+the backend remains responsible for validating a payload, running the
+approval/clarification flow, executing the resulting Task/Meeting, and audit
+storage. Agent liveness and run progress may still be forwarded through
+`POST /api/v1/ai/agents/{agentId}/heartbeat` and
+`POST /api/v1/ai/jobs/{jobId}/events`, but the backend does not currently
+consume either.
 
 ## Chief-of-Staff chat and briefing integration
 

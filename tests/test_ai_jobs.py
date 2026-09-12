@@ -63,7 +63,7 @@ def _clear_overrides():
     app.dependency_overrides.clear()
 
 
-def test_analyze_source_job_reads_context_and_submits_a_meeting_proposal(monkeypatch):
+def test_analyze_source_job_uses_inline_context_and_returns_a_meeting_action(monkeypatch):
     registry = build_default_registry()
     memory = MemoryStore()
     llm = ScriptedLLM(
@@ -100,8 +100,6 @@ def test_analyze_source_job_reads_context_and_submits_a_meeting_proposal(monkeyp
     app.dependency_overrides[get_registry] = lambda: registry
     app.dependency_overrides[get_memory] = lambda: memory
     app.dependency_overrides[get_llm_client] = lambda: llm
-    gateway = FakeGateway()
-    monkeypatch.setattr("app.routers.ai_jobs._gateway", lambda: gateway)
     monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
 
     client = TestClient(app)
@@ -110,18 +108,196 @@ def test_analyze_source_job_reads_context_and_submits_a_meeting_proposal(monkeyp
         headers={"x-ai-actions-secret": "gateway-secret"},
         json={
             "schemaVersion": "1.0",
-            "jobId": "job-1",
+            "jobId": "source-zoom_meeting-meeting-1",
             "organizationId": "org-1",
-            "agent": {"id": "operations-agent", "name": "Operations Agent"},
+            "agent": {"id": "operations-agent", "name": "Operations Agent", "type": "OPERATIONS"},
             "source": {"type": "ZOOM_MEETING", "id": "meeting-1"},
+            "context": {
+                "organizationId": "org-1",
+                "source": {"type": "ZOOM_MEETING", "id": "meeting-1"},
+                "occurredAt": "2026-09-08T10:00:00Z",
+                "organization": {"organizationId": "org-1", "timezone": "Asia/Dhaka"},
+                "meeting": {"platform": "ZOOM", "participants": ["John Smith"], "transcriptAvailable": True},
+                "transcript": {"text": "Let's schedule a follow-up meeting.", "wordCount": 6},
+            },
         },
     )
 
     assert response.status_code == 200
-    assert response.json()["submitted_proposals"][0]["action_type"] == "SCHEDULE_MEETING"
-    assert gateway.proposals[0]["payload"]["timezone"] == "Asia/Dhaka"
-    assert len(gateway.events) == 2
-    assert gateway.proposals[0]["proposalId"] == "job-1-proposal-1"
+    body = response.json()
+    assert body["requestId"] == "source-zoom_meeting-meeting-1"
+    assert body["source"] == {"type": "ZOOM_MEETING", "id": "meeting-1"}
+    assert "submitted_proposals" not in body
+    (action,) = body["actions"]
+    assert action["actionType"] == "SCHEDULE_MEETING"
+    assert action["actionId"] == "source-zoom_meeting-meeting-1-meeting-001"
+    assert action["proposedByAgent"] == {"id": "operations-agent", "name": "Operations Agent", "type": "OPERATIONS"}
+    assert action["payload"]["timezone"] == "Asia/Dhaka"
+    assert action["payload"]["startsAt"] == "2026-09-09T10:00:00Z"
+    assert action.get("clarificationQuestions") is None
+    assert body["analysis"]["customerIntelligence"]["riskLevel"] == "LOW"
+
+
+def test_analyze_source_job_asks_for_clarification_when_meeting_time_is_ambiguous(monkeypatch):
+    registry = build_default_registry()
+    memory = MemoryStore()
+    llm = ScriptedLLM(
+        [
+            LLMTurn(
+                content=None,
+                tool_calls=[
+                    tool_call(
+                        "submit_call_analysis",
+                        {
+                            "agents": ["operations_agent"],
+                            "tasks": [
+                                {
+                                    "name": "Schedule follow-up",
+                                    "type": "zoom_meeting",
+                                    "agent_name": "operations_agent",
+                                    "tool_name": "calendar.create_event",
+                                    "required_body": {
+                                        "title": "Follow-up",
+                                        "start_time": "tomorrow afternoon",
+                                        "end_time": "tomorrow afternoon",
+                                    },
+                                }
+                            ],
+                            "sentiment_analysis": {"score": {"positive": 70, "neutral": 20, "negative": 10}},
+                            "customer_intelligence": {"health_score": 80, "risk_level": "low"},
+                            "pattern_detection": {"value_proposition": 0, "pricing_objection": 0, "budget_approval": 0, "market_trends": 0, "follow_up_requests": 80},
+                        },
+                    )
+                ],
+            )
+        ]
+    )
+    app.dependency_overrides[get_registry] = lambda: registry
+    app.dependency_overrides[get_memory] = lambda: memory
+    app.dependency_overrides[get_llm_client] = lambda: llm
+    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
+
+    response = TestClient(app).post(
+        "/api/v1/ai/jobs/analyze-source",
+        headers={"x-ai-actions-secret": "gateway-secret"},
+        json={
+            "jobId": "job-1",
+            "organizationId": "org-1",
+            "agent": {"id": "operations-agent", "name": "Operations Agent", "type": "OPERATIONS"},
+            "source": {"type": "ZOOM_MEETING", "id": "meeting-1"},
+            "context": {"transcript": {"text": "Let's meet tomorrow afternoon."}},
+        },
+    )
+
+    assert response.status_code == 200
+    (action,) = response.json()["actions"]
+    assert action["payload"].get("startsAt") is None
+    assert action["clarificationQuestions"][0]["field"] == "startsAt"
+
+
+def test_analyze_source_job_requires_service_credential():
+    client = TestClient(app)
+    response = client.post("/api/v1/ai/jobs/analyze-source", json={})
+    assert response.status_code in {401, 503}
+
+
+def test_refine_action_resolves_a_clarified_meeting_time(monkeypatch):
+    llm = ScriptedLLM(
+        [
+            LLMTurn(
+                content=None,
+                tool_calls=[
+                    tool_call(
+                        "resolve_action_clarification",
+                        {
+                            "payload_updates": {"startsAt": "2026-09-15T15:00:00.000Z"},
+                            "resolved": True,
+                            "clarification_questions": [],
+                        },
+                    )
+                ],
+            )
+        ]
+    )
+    app.dependency_overrides[get_llm_client] = lambda: llm
+    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
+
+    response = TestClient(app).post(
+        "/api/v1/ai/actions/refine",
+        headers={"x-ai-actions-secret": "gateway-secret"},
+        json={
+            "requestId": "source-zoom_meeting-meeting-1",
+            "proposal": {
+                "id": "66dd9bdfa847ea856c7b41d2",
+                "requestId": "source-zoom_meeting-meeting-1",
+                "actionType": "SCHEDULE_MEETING",
+                "proposedByAgent": {"id": "operations-agent", "name": "Layla", "type": "OPERATIONS"},
+                "source": {"type": "ZOOM_MEETING", "id": "meeting-1"},
+                "payload": {"platform": "ZOOM", "title": "Project follow-up meeting", "timezone": "Asia/Dhaka"},
+                "clarificationQuestions": [
+                    {"id": "meeting-start-time", "field": "startsAt", "question": "What time should the meeting start?", "inputType": "TIME", "required": True}
+                ],
+                "clarificationAnswers": {},
+            },
+            "clarification": {"questionId": "meeting-start-time", "answer": "September 15, 2026 at 3:00 PM Asia/Dhaka"},
+        },
+    )
+
+    assert response.status_code == 200
+    action = response.json()["action"]
+    assert action["actionId"] == "source-zoom_meeting-meeting-1-meeting-001"
+    assert action["actionType"] == "SCHEDULE_MEETING"
+    assert action["payload"]["startsAt"] == "2026-09-15T15:00:00.000Z"
+    assert action["payload"]["durationMinutes"] == 30
+    assert action.get("clarificationQuestions") is None
+
+
+def test_refine_action_asks_again_when_the_answer_is_still_incomplete(monkeypatch):
+    llm = ScriptedLLM(
+        [
+            LLMTurn(
+                content=None,
+                tool_calls=[
+                    tool_call(
+                        "resolve_action_clarification",
+                        {
+                            "payload_updates": {},
+                            "resolved": False,
+                            "clarification_questions": [
+                                {"id": "meeting-start-date", "field": "startsAt", "question": "What date should the meeting take place?", "inputType": "DATE", "required": True}
+                            ],
+                        },
+                    )
+                ],
+            )
+        ]
+    )
+    app.dependency_overrides[get_llm_client] = lambda: llm
+    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
+
+    response = TestClient(app).post(
+        "/api/v1/ai/actions/refine",
+        headers={"x-ai-actions-secret": "gateway-secret"},
+        json={
+            "requestId": "source-zoom_meeting-meeting-1",
+            "proposal": {
+                "requestId": "source-zoom_meeting-meeting-1",
+                "actionType": "SCHEDULE_MEETING",
+                "proposedByAgent": {"id": "operations-agent", "name": "Layla", "type": "OPERATIONS"},
+                "payload": {"platform": "ZOOM", "title": "Project follow-up meeting", "timezone": "Asia/Dhaka"},
+                "clarificationQuestions": [
+                    {"id": "meeting-start-time", "field": "startsAt", "question": "What time should the meeting start?", "inputType": "TIME", "required": True}
+                ],
+                "clarificationAnswers": {},
+            },
+            "clarification": {"questionId": "meeting-start-time", "answer": "3:00 PM"},
+        },
+    )
+
+    assert response.status_code == 200
+    action = response.json()["action"]
+    assert action["payload"].get("startsAt") is None
+    assert action["clarificationQuestions"][0]["field"] == "startsAt"
 
 
 def test_analyze_source_job_requires_service_credential():

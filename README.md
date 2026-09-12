@@ -32,18 +32,28 @@ Tests never call the real OpenAI API - a `ScriptedLLM` test double
 
 Set `AI_ACTIONS_SHARED_SECRET` to the same service-to-service secret the backend
 sends as `x-ai-actions-secret`. `POST /api/v1/ai/jobs/analyze-source` is a pure,
-stateless analysis call: the backend sends the job/agent/source reference plus
-bounded `context` (organization, meeting, and transcript data) inline in the
-request body, and the AI service returns `requestId`, `source`, `actions`, and
-`analysis` as raw JSON in the same response - it never fetches source or
-organization data itself, and it never calls back into the backend to submit a
+stateless analysis call: the backend sends the job/source reference plus bounded
+`context` (organization, requester, effective timezone, meeting, and transcript
+data) inline in the request body - there is no `agent` field, since the backend
+does not choose or assign one - and the AI service returns `requestId`, `source`,
+`actions`, and `analysis` as raw JSON in the same response. It never fetches source
+or organization data itself, and it never calls back into the backend to submit a
 proposal, task, meeting, or job event. `POST /api/v1/ai/actions/refine` is the
 same shape of stateless call for resolving one clarification answer into an
-action's payload.
+action's payload, and always preserves the original `proposedByAgent` snapshot.
 
-Returned actions are only ever `CREATE_TASK` or `SCHEDULE_MEETING`. This service
-never calls task, calendar, CRM, email, or meeting-creation endpoints itself -
-the backend remains responsible for validating a payload, running the
+Returned actions are only ever `CREATE_TASK` or `SCHEDULE_MEETING`, and each one's
+`proposedByAgent` is selected by this service's master agent from a local,
+durable **agent catalog** synchronized from the backend (see
+[`src/agent_catalog.py`](src/agent_catalog.py) and the "Agent catalog
+synchronization" section of
+[`AI_SERVICE_ROUTES_API.md`](AI_SERVICE_ROUTES_API.md)) - never invented, and
+never assigned by the backend. If no `ACTIVE` agent is synchronized yet for an
+organization, the corresponding action is simply dropped rather than sent with a
+fabricated identity.
+
+This service never calls task, calendar, CRM, email, or meeting-creation endpoints
+itself - the backend remains responsible for validating a payload, running the
 approval/clarification flow, executing the resulting Task/Meeting, and audit
 storage. Agent liveness and run progress may still be forwarded through
 `POST /api/v1/ai/agents/{agentId}/heartbeat` and
@@ -77,6 +87,7 @@ keeps approvals and execution state backend-authoritative.
   memory.py     Business context / conversation memory store
   briefing.py   Daily executive briefing generator
   llm.py        LLM client + shared tool-use loop
+  agent_catalog.py  Local durable read model of the backend's agent catalog (§0)
 /app            FastAPI HTTP layer over /src
 tests/          pytest suite (unit + FastAPI TestClient)
 ```

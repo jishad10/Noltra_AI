@@ -12,6 +12,7 @@ from .types import RequestContext
 
 TASK_RISK_LEVELS = {"low", "medium", "high"}
 CUSTOMER_RISK_LEVELS = {"low", "medium", "high", "critical"}
+CLASSIFIED_SEGMENT_CATEGORIES = {"OBJECTION", "COMMITMENT", "ACTION_ITEM"}
 
 ANALYSIS_TOOL_NAME = "submit_call_analysis"
 
@@ -51,11 +52,24 @@ class CustomerIntelligence:
 
 @dataclass
 class PatternDetection:
-    value_proposition: float
-    pricing_objection: float
-    budget_approval: float
-    market_trends: float
-    follow_up_requests: float
+    """Each field is `None` when the model could not meaningfully evaluate that
+    signal - never defaulted to `0`, which would instead mean "evaluated, absent"."""
+
+    value_proposition: float | None
+    pricing_objection: float | None
+    budget_approval: float | None
+    market_trends: float | None
+    follow_up_requests: float | None
+
+
+@dataclass
+class ClassifiedSegment:
+    category: str
+    text: str
+    speaker: str | None = None
+    start_time_seconds: float | None = None
+    end_time_seconds: float | None = None
+    confidence: float | None = None
 
 
 @dataclass
@@ -63,9 +77,12 @@ class RecordingAnalysisResult:
     request_id: str
     agents: list[str]
     tasks: list[ExtractedTask]
+    summary: str
+    overall_confidence: float | None
     sentiment_analysis: SentimentAnalysis
     customer_intelligence: CustomerIntelligence
     pattern_detection: PatternDetection
+    classified_segments: list[ClassifiedSegment]
 
 
 def _actionable_tools(registry: ToolRegistry) -> list[AgentTool]:
@@ -114,11 +131,13 @@ TASK EXTRACTION RULES
 DATE AND TIME RULES
 - Every `start_time`, `end_time`, and `due_date` value you output must be an absolute,
   strict ISO-8601 timestamp with a timezone offset or `Z` (e.g. "2026-09-15T15:00:00Z").
-  Compute it from the "Occurred at" reference time below and the organization's
-  timezone in the business context. Never output a relative phrase such as "tomorrow",
+  Compute it from the "Occurred at" reference time and the effective timezone stated
+  below, if one was given. Never output a relative phrase such as "tomorrow",
   "next week", or a bare time such as "3 PM".
-- If you cannot determine an exact absolute date/time for a field with certainty, omit
-  that field entirely rather than guessing. A human will be asked to clarify it instead.
+- If no effective timezone was stated, or you cannot determine an exact absolute
+  date/time for a field with certainty even with one, omit that field entirely rather
+  than guessing. A human will be asked to clarify it instead. Never substitute a
+  timezone of your own (no hard-coded default, no UTC, no guess).
 
 TOOLS AVAILABLE (tool_name (category): description. Fields. Required.)
 {_tool_catalog_text(tools)}
@@ -130,9 +149,21 @@ ANALYSIS RULES
   an overall risk_level for this customer/account.
 - pattern_detection: a score out of 100 for how strongly each of value_proposition,
   pricing_objection, budget_approval, market_trends, and follow_up_requests showed up
-  in the conversation.
+  in the conversation. Omit a signal entirely if the transcript gives you nothing to
+  meaningfully judge it by - do not default it to 0. Only output 0 when you actually
+  looked for that signal and it was absent.
 - Base every score strictly on what's actually in the transcript - do not fabricate
-  signals that aren't there; use low scores when a signal is simply absent.
+  signals that aren't there.
+- summary: a short plain-text summary of what this call/meeting was about (a few
+  sentences, not a transcript recap).
+- overall_confidence: your confidence (0 to 1) in this analysis as a whole. Omit it
+  if you have no meaningful basis to estimate it.
+- classified_segments: up to 500 short transcript excerpts worth surfacing, each
+  tagged with exactly one category - OBJECTION (pushback/concern raised), COMMITMENT
+  (someone agreed to do or provide something), or ACTION_ITEM (a concrete follow-up
+  action was named). Quote the actual words said (`text`), name the `speaker` when
+  known, and include timestamps only when you actually have them. Return an empty
+  list if nothing in the transcript fits one of these categories.
 
 BUSINESS CONTEXT FOR THIS ORGANIZATION
 {business_context or "No stored business context."}
@@ -204,8 +235,28 @@ def build_analysis_tool_spec(agent_names: list[str], tools: list[AgentTool]) -> 
                         "required": ["health_score", "risk_level"],
                         "additionalProperties": False,
                     },
+                    "summary": {"type": "string", "description": "Short plain-text summary of what this call/meeting was about."},
+                    "overall_confidence": {"type": "number", "minimum": 0, "maximum": 1, "description": "Confidence in this analysis as a whole. Omit if you have no meaningful basis to estimate it."},
+                    "classified_segments": {
+                        "type": "array",
+                        "description": "Up to 500 notable transcript excerpts, each tagged with exactly one category.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "category": {"type": "string", "enum": sorted(CLASSIFIED_SEGMENT_CATEGORIES)},
+                                "text": {"type": "string", "description": "The actual words said, quoted from the transcript."},
+                                "speaker": {"type": "string"},
+                                "start_time_seconds": {"type": "number", "minimum": 0},
+                                "end_time_seconds": {"type": "number", "minimum": 0},
+                                "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+                            },
+                            "required": ["category", "text"],
+                            "additionalProperties": False,
+                        },
+                    },
                     "pattern_detection": {
                         "type": "object",
+                        "description": "Omit a signal entirely (do not send it) if the transcript gives no meaningful basis to judge it.",
                         "properties": {
                             "value_proposition": {"type": "number", "minimum": 0, "maximum": 100},
                             "pricing_objection": {"type": "number", "minimum": 0, "maximum": 100},
@@ -213,11 +264,11 @@ def build_analysis_tool_spec(agent_names: list[str], tools: list[AgentTool]) -> 
                             "market_trends": {"type": "number", "minimum": 0, "maximum": 100},
                             "follow_up_requests": {"type": "number", "minimum": 0, "maximum": 100},
                         },
-                        "required": ["value_proposition", "pricing_objection", "budget_approval", "market_trends", "follow_up_requests"],
+                        "required": [],
                         "additionalProperties": False,
                     },
                 },
-                "required": ["agents", "tasks", "sentiment_analysis", "customer_intelligence", "pattern_detection"],
+                "required": ["agents", "tasks", "summary", "sentiment_analysis", "customer_intelligence", "pattern_detection"],
                 "additionalProperties": False,
             },
         },
@@ -230,6 +281,18 @@ def _clamp(value: Any) -> float:
     except (TypeError, ValueError):
         return 0.0
     return max(0.0, min(100.0, number))
+
+
+def _clamp_optional(value: Any, *, upper: float = 100.0) -> float | None:
+    """Unlike `_clamp`, a missing/unparsable value stays `None` ("not evaluated")
+    instead of collapsing to `0.0` ("evaluated, absent")."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, min(upper, number))
 
 
 class RecordingAnalyzer:
@@ -250,6 +313,7 @@ class RecordingAnalyzer:
         participants: list[str] | None = None,
         occurred_at: str | None = None,
         business_context: str | None = None,
+        effective_timezone: str | None = None,
     ) -> RecordingAnalysisResult:
         text = " ".join(transcript.strip().split())
         if business_context is None:
@@ -262,6 +326,13 @@ class RecordingAnalyzer:
             header_bits.append(f"Participants: {', '.join(participants)}")
         if occurred_at:
             header_bits.append(f"Occurred at: {occurred_at}")
+        if effective_timezone:
+            header_bits.append(f"Effective timezone for interpreting relative dates/times: {effective_timezone}")
+        else:
+            header_bits.append(
+                "No effective timezone was supplied for this request - do not guess one; "
+                "omit any date/time field you cannot resolve without it."
+            )
         user_message = "\n".join(header_bits) + f"\n\nTranscript:\n{text}"
 
         tool_spec = build_analysis_tool_spec(list(AGENTS.keys()), tools)
@@ -317,20 +388,46 @@ class RecordingAnalyzer:
             risk_level=ci_risk if ci_risk in CUSTOMER_RISK_LEVELS else "medium",
         )
 
-        pd = payload.get("pattern_detection", {})
+        pd = payload.get("pattern_detection") or {}
         pattern_detection_out = PatternDetection(
-            value_proposition=_clamp(pd.get("value_proposition")),
-            pricing_objection=_clamp(pd.get("pricing_objection")),
-            budget_approval=_clamp(pd.get("budget_approval")),
-            market_trends=_clamp(pd.get("market_trends")),
-            follow_up_requests=_clamp(pd.get("follow_up_requests")),
+            value_proposition=_clamp_optional(pd.get("value_proposition")),
+            pricing_objection=_clamp_optional(pd.get("pricing_objection")),
+            budget_approval=_clamp_optional(pd.get("budget_approval")),
+            market_trends=_clamp_optional(pd.get("market_trends")),
+            follow_up_requests=_clamp_optional(pd.get("follow_up_requests")),
         )
+
+        summary = str(payload.get("summary") or "").strip()[:10_000]
+        overall_confidence = _clamp_optional(payload.get("overall_confidence"), upper=1.0)
+
+        segments_out: list[ClassifiedSegment] = []
+        for raw_segment in payload.get("classified_segments") or []:
+            if not isinstance(raw_segment, dict):
+                continue
+            category = str(raw_segment.get("category") or "").upper()
+            text = raw_segment.get("text")
+            if category not in CLASSIFIED_SEGMENT_CATEGORIES or not isinstance(text, str) or not text.strip():
+                continue  # not a real category or has no quoted text - drop rather than surface a broken segment
+            segments_out.append(
+                ClassifiedSegment(
+                    category=category,
+                    text=text.strip()[:5_000],
+                    speaker=raw_segment.get("speaker") or None,
+                    start_time_seconds=_clamp_optional(raw_segment.get("start_time_seconds"), upper=float("inf")),
+                    end_time_seconds=_clamp_optional(raw_segment.get("end_time_seconds"), upper=float("inf")),
+                    confidence=_clamp_optional(raw_segment.get("confidence"), upper=1.0),
+                )
+            )
+        segments_out = segments_out[:500]
 
         return RecordingAnalysisResult(
             request_id=request_id,
             agents=agents_out,
             tasks=tasks_out,
+            summary=summary,
+            overall_confidence=overall_confidence,
             sentiment_analysis=sentiment_out,
             customer_intelligence=customer_intelligence_out,
             pattern_detection=pattern_detection_out,
+            classified_segments=segments_out,
         )

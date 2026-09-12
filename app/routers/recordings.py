@@ -90,10 +90,12 @@ async def analyze_recording(
             risk_level=result.customer_intelligence.risk_level,
         ),
         pattern_detection=PatternDetectionOut(
-            value_proposition=result.pattern_detection.value_proposition,
-            pricing_objection=result.pattern_detection.pricing_objection,
-            budget_approval=result.pattern_detection.budget_approval,
-            market_trends=result.pattern_detection.market_trends,
-            follow_up_requests=result.pattern_detection.follow_up_requests,
+            # This legacy response shape predates optional pattern signals - a signal
+            # the model didn't evaluate is reported as 0 here, same as before.
+            value_proposition=result.pattern_detection.value_proposition or 0.0,
+            pricing_objection=result.pattern_detection.pricing_objection or 0.0,
+            budget_approval=result.pattern_detection.budget_approval or 0.0,
+            market_trends=result.pattern_detection.market_trends or 0.0,
+            follow_up_requests=result.pattern_detection.follow_up_requests or 0.0,
         ),
     )

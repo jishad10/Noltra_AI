@@ -15,6 +15,14 @@ def _jwt_secret(monkeypatch):
     monkeypatch.setattr(settings, "jwt_access_secret", TEST_JWT_SECRET)
 
 
+@pytest.fixture(autouse=True)
+def _agent_catalog_store_path(tmp_path, monkeypatch):
+    """Keep every test's AgentCatalogStore off the real repo `data/` directory,
+    including the one FastAPI's lifespan builds by default for tests that never
+    override `get_agent_catalog`."""
+    monkeypatch.setattr(settings, "agent_catalog_store_path", str(tmp_path / "agent_catalog.json"))
+
+
 def make_token(
     user_id: str = "user-1",
     organization_id: str = "org-1",

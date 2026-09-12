@@ -275,6 +275,44 @@ agent.
 
 ---
 
+## Agent catalog synchronization (contract §0)
+
+Ownership: the Main Backend `agents` collection is the source of truth; this
+service keeps a durable local read model (a JSON file at `AGENT_CATALOG_STORE_PATH`,
+default `data/agent_catalog.json`) that it populates two ways:
+
+- **Bootstrap/reconciliation** - this service calls
+  `GET {BACKEND_API_URL}{MAIN_BACKEND_AGENT_CATALOG_PATH}` (default path
+  `/api/v1/ai-internal/agents`, paginated via `cursor`/`nextCursor`) with
+  `x-ai-actions-secret`, at startup and every `AGENT_CATALOG_RECONCILE_INTERVAL_SECONDS`
+  (default 900s). **Off by default** (`AGENT_CATALOG_AUTO_BOOTSTRAP=false`) until
+  Main Backend ships that endpoint - flip it on once it has.
+- **Incremental events** - Main Backend calls the route below on every agent
+  create/update/disable/reactivate.
+
+### `POST /api/v1/ai/agents/events`
+
+```json
+// request
+{
+  "schemaVersion": "1.0",
+  "eventId": "agent-66cc9bdfa847ea856c7b41a1-v3",
+  "eventType": "AGENT_UPSERTED",
+  "organizationId": "66cc9bdfa847ea856c7b41d1",
+  "agent": { "id": "66cc9bdfa847ea856c7b41a1", "name": "Layla", "type": "OPERATIONS", "status": "ACTIVE", "version": 3 },
+  "occurredAt": "2026-09-12T10:00:00.000Z"
+}
+
+// response
+{ "eventId": "agent-66cc9bdfa847ea856c7b41a1-v3", "accepted": true }
+```
+
+`eventType`: `AGENT_UPSERTED`, `AGENT_DISABLED`, or `AGENT_ACTIVATED`. Always
+idempotent - a retried `eventId`, or an `agent.version` not newer than what's
+already applied, is accepted (`200`) with no change, so Main Backend can always
+safely retry delivery. A `DISABLED` agent stays in the catalog for identity/history
+but is excluded from every future `proposedByAgent` selection below.
+
 ## AI service gateway routes
 
 All routes below require `x-ai-actions-secret`.
@@ -283,6 +321,9 @@ All routes below require `x-ai-actions-secret`.
 
 Pure analysis: reads `context` inline and returns raw JSON only. This route never
 calls back into the Main Backend - no job-event, proposal, or write callback is made.
+There is no `agent` field in the request - Main Backend does not choose or assign an
+agent; this service's master agent/orchestrator selects each action's
+`proposedByAgent` from the synchronized catalog above.
 
 ```json
 // request
@@ -291,13 +332,14 @@ calls back into the Main Backend - no job-event, proposal, or write callback is 
   "jobId": "source-zoom_meeting-meeting-1",
   "idempotencyKey": "source-zoom_meeting-meeting-1",
   "organizationId": "org-1",
-  "agent": { "id": "operations-agent", "name": "Operations Agent", "type": "OPERATIONS" },
   "source": { "type": "ZOOM_MEETING", "id": "meeting-1" },
   "context": {
     "organizationId": "org-1",
     "source": { "type": "ZOOM_MEETING", "id": "meeting-1" },
     "occurredAt": "2026-09-10T09:30:00.000Z",
     "organization": { "organizationId": "org-1", "name": "Example Ltd.", "timezone": "Asia/Dhaka" },
+    "requester": { "userId": "66cc9bdfa847ea856c7b41d5", "name": "Rifat Hossain", "timezone": "America/New_York" },
+    "effectiveTimezone": "America/New_York",
     "meeting": { "platform": "ZOOM", "participants": ["Customer", "Account Executive"], "transcriptAvailable": true },
     "transcript": { "text": "Customer: Please send the revised proposal tomorrow.", "segments": [], "wordCount": 8 }
   },
@@ -312,35 +354,54 @@ calls back into the Main Backend - no job-event, proposal, or write callback is 
     {
       "actionId": "source-zoom_meeting-meeting-1-task-001",
       "actionType": "CREATE_TASK",
-      "proposedByAgent": { "id": "operations-agent", "name": "Operations Agent", "type": "OPERATIONS" },
+      "proposedByAgent": { "id": "66cc9bdfa847ea856c7b41a1", "name": "Layla", "type": "OPERATIONS" },
       "payload": { "title": "Send revised proposal", "priority": "MEDIUM" },
       "confidence": 0.8,
-      "riskLevel": null,
       "evidence": []
     }
   ],
   "analysis": {
+    "summary": "The customer asked for a revised proposal.",
+    "overallConfidence": 0.8,
     "sentimentAnalysis": { "score": { "positive": 40, "neutral": 50, "negative": 10 } },
     "customerIntelligence": { "healthScore": 80, "riskLevel": "LOW" },
-    "patternDetection": { "valueProposition": 0, "pricingObjection": 0, "budgetApproval": 0, "marketTrends": 0, "followUpRequests": 80 }
+    "patternDetection": { "followUpRequests": 80 },
+    "classifiedSegments": []
   }
 }
 ```
 
-`source.type`: `CALL_AUDIO`, `CALL_TRANSCRIPT`, `ZOOM_MEETING`, or `GOOGLE_MEET`.
-`context` is bounded data prepared by Main Backend; this service uses it directly and
-never calls back for source or organization context. Only `CREATE_TASK` and
-`SCHEDULE_MEETING` actions are emitted. `actionId` is deterministic:
-`{jobId}-task-{seq}` / `{jobId}-meeting-{seq}`, zero-padded to 3 digits, stable on
-retry. A `SCHEDULE_MEETING` action whose start time could not be computed as a
-strict ISO-8601 timestamp is returned with `clarificationQuestions` instead of a
-guessed `startsAt`; `CREATE_TASK.dueDate` is simply omitted when ambiguous, since it
-is optional.
+`source.type`: `CALL_AUDIO`, `CALL_TRANSCRIPT`, `ZOOM_MEETING`, `GOOGLE_MEET`, or
+`USER_MESSAGE`. `context` is bounded data prepared by Main Backend; this service
+uses it directly and never calls back for source or organization context. Only
+`CREATE_TASK` and `SCHEDULE_MEETING` actions are emitted; there is no action-level
+`riskLevel` field (use `payload.priority` and `analysis.customerIntelligence.riskLevel`
+instead). `actionId` is deterministic: `{jobId}-task-{seq}` / `{jobId}-meeting-{seq}`,
+zero-padded to 3 digits, stable on retry.
+
+`context.effectiveTimezone` (Main Backend's resolved default: the requester's IANA
+timezone, else the organization's) is the only timezone this service uses to
+interpret relative dates - it never hard-codes `Asia/Dhaka`, UTC, or its own server
+timezone. A `SCHEDULE_MEETING` action whose start time or timezone could not be
+resolved is returned with `clarificationQuestions` instead of a guess;
+`CREATE_TASK.dueDate` is simply omitted when ambiguous, since it is optional.
+
+`analysis.patternDetection` only includes signals the model could meaningfully
+evaluate - a missing key means "not evaluated", `0` means "evaluated, absent".
+`analysis.classifiedSegments` (max 500) tags notable transcript excerpts as
+`OBJECTION`, `COMMITMENT`, or `ACTION_ITEM`.
+
+If no `ACTIVE` agent exists yet in the synchronized catalog for this organization
+(and category), the corresponding action is dropped entirely rather than sent with
+an invented `proposedByAgent` - send at least one `AGENT_UPSERTED` event (or wait
+for bootstrap) for an organization before expecting task/meeting proposals for it.
 
 ### `POST /api/v1/ai/actions/refine`
 
 Resolves one clarification answer into an action's payload. Preserves the original
-`actionId`/`actionType`. May return another `clarificationQuestions` list if the
+`actionId`, `actionType`, **and** `proposedByAgent` snapshot exactly as received -
+it never reassigns the agent from the catalog, even if the catalog changed after
+the draft was created. May return another `clarificationQuestions` list if the
 answer is still incomplete - this endpoint is stateless, so every fact needed to
 resolve the answer must be present in `proposal` (its `payload`, `clarificationQuestions`,
 and accumulated `clarificationAnswers`); it never calls back into the Main Backend.

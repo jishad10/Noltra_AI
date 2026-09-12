@@ -3,14 +3,33 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from app.deps import get_llm_client, get_memory, get_orchestrator, get_registry
+from app.deps import get_agent_catalog, get_llm_client, get_memory, get_orchestrator, get_registry
 from app.main import app
+from src.agent_catalog import AgentCatalogEntry, AgentCatalogStore
 from src.config import settings
 from src.llm import LLMTurn
 from src.memory import MemoryStore
 from src.tools.registry import build_default_registry
 
 from .fakes import ScriptedLLM, tool_call
+
+
+def _seeded_catalog(tmp_path, organization_id: str = "org-1", agent_type: str = "OPERATIONS") -> AgentCatalogStore:
+    """A catalog store pre-populated with one ACTIVE agent, as if a bootstrap or
+    AGENT_UPSERTED event had already synchronized it (contract §0)."""
+    store = AgentCatalogStore(tmp_path / "agent_catalog.json")
+    store.apply_event(
+        "seed-event-1",
+        AgentCatalogEntry(
+            id="66cc9bdfa847ea856c7b41a1",
+            organization_id=organization_id,
+            name="Layla",
+            type=agent_type,
+            status="ACTIVE",
+            version=1,
+        ),
+    )
+    return store
 
 
 class FakeGateway:
@@ -63,7 +82,7 @@ def _clear_overrides():
     app.dependency_overrides.clear()
 
 
-def test_analyze_source_job_uses_inline_context_and_returns_a_meeting_action(monkeypatch):
+def test_analyze_source_job_uses_inline_context_and_returns_a_meeting_action(monkeypatch, tmp_path):
     registry = build_default_registry()
     memory = MemoryStore()
     llm = ScriptedLLM(
@@ -88,9 +107,10 @@ def test_analyze_source_job_uses_inline_context_and_returns_a_meeting_action(mon
                                     },
                                 }
                             ],
+                            "summary": "The customer asked for a follow-up meeting.",
                             "sentiment_analysis": {"score": {"positive": 70, "neutral": 20, "negative": 10}},
                             "customer_intelligence": {"health_score": 80, "risk_level": "low"},
-                            "pattern_detection": {"value_proposition": 0, "pricing_objection": 0, "budget_approval": 0, "market_trends": 0, "follow_up_requests": 80},
+                            "pattern_detection": {"follow_up_requests": 80},
                         },
                     )
                 ],
@@ -100,6 +120,7 @@ def test_analyze_source_job_uses_inline_context_and_returns_a_meeting_action(mon
     app.dependency_overrides[get_registry] = lambda: registry
     app.dependency_overrides[get_memory] = lambda: memory
     app.dependency_overrides[get_llm_client] = lambda: llm
+    app.dependency_overrides[get_agent_catalog] = lambda: _seeded_catalog(tmp_path)
     monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
 
     client = TestClient(app)
@@ -110,13 +131,13 @@ def test_analyze_source_job_uses_inline_context_and_returns_a_meeting_action(mon
             "schemaVersion": "1.0",
             "jobId": "source-zoom_meeting-meeting-1",
             "organizationId": "org-1",
-            "agent": {"id": "operations-agent", "name": "Operations Agent", "type": "OPERATIONS"},
             "source": {"type": "ZOOM_MEETING", "id": "meeting-1"},
             "context": {
                 "organizationId": "org-1",
                 "source": {"type": "ZOOM_MEETING", "id": "meeting-1"},
                 "occurredAt": "2026-09-08T10:00:00Z",
                 "organization": {"organizationId": "org-1", "timezone": "Asia/Dhaka"},
+                "effectiveTimezone": "Asia/Dhaka",
                 "meeting": {"platform": "ZOOM", "participants": ["John Smith"], "transcriptAvailable": True},
                 "transcript": {"text": "Let's schedule a follow-up meeting.", "wordCount": 6},
             },
@@ -131,14 +152,17 @@ def test_analyze_source_job_uses_inline_context_and_returns_a_meeting_action(mon
     (action,) = body["actions"]
     assert action["actionType"] == "SCHEDULE_MEETING"
     assert action["actionId"] == "source-zoom_meeting-meeting-1-meeting-001"
-    assert action["proposedByAgent"] == {"id": "operations-agent", "name": "Operations Agent", "type": "OPERATIONS"}
+    assert action["proposedByAgent"] == {"id": "66cc9bdfa847ea856c7b41a1", "name": "Layla", "type": "OPERATIONS"}
+    assert "riskLevel" not in action
     assert action["payload"]["timezone"] == "Asia/Dhaka"
     assert action["payload"]["startsAt"] == "2026-09-09T10:00:00Z"
     assert action.get("clarificationQuestions") is None
+    assert body["analysis"]["summary"] == "The customer asked for a follow-up meeting."
     assert body["analysis"]["customerIntelligence"]["riskLevel"] == "LOW"
+    assert body["analysis"]["patternDetection"] == {"followUpRequests": 80.0}
 
 
-def test_analyze_source_job_asks_for_clarification_when_meeting_time_is_ambiguous(monkeypatch):
+def test_analyze_source_job_asks_for_clarification_when_meeting_time_is_ambiguous(monkeypatch, tmp_path):
     registry = build_default_registry()
     memory = MemoryStore()
     llm = ScriptedLLM(
@@ -163,9 +187,10 @@ def test_analyze_source_job_asks_for_clarification_when_meeting_time_is_ambiguou
                                     },
                                 }
                             ],
+                            "summary": "The customer wants to meet again.",
                             "sentiment_analysis": {"score": {"positive": 70, "neutral": 20, "negative": 10}},
                             "customer_intelligence": {"health_score": 80, "risk_level": "low"},
-                            "pattern_detection": {"value_proposition": 0, "pricing_objection": 0, "budget_approval": 0, "market_trends": 0, "follow_up_requests": 80},
+                            "pattern_detection": {"follow_up_requests": 80},
                         },
                     )
                 ],
@@ -175,6 +200,7 @@ def test_analyze_source_job_asks_for_clarification_when_meeting_time_is_ambiguou
     app.dependency_overrides[get_registry] = lambda: registry
     app.dependency_overrides[get_memory] = lambda: memory
     app.dependency_overrides[get_llm_client] = lambda: llm
+    app.dependency_overrides[get_agent_catalog] = lambda: _seeded_catalog(tmp_path)
     monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
 
     response = TestClient(app).post(
@@ -183,7 +209,6 @@ def test_analyze_source_job_asks_for_clarification_when_meeting_time_is_ambiguou
         json={
             "jobId": "job-1",
             "organizationId": "org-1",
-            "agent": {"id": "operations-agent", "name": "Operations Agent", "type": "OPERATIONS"},
             "source": {"type": "ZOOM_MEETING", "id": "meeting-1"},
             "context": {"transcript": {"text": "Let's meet tomorrow afternoon."}},
         },
@@ -192,7 +217,66 @@ def test_analyze_source_job_asks_for_clarification_when_meeting_time_is_ambiguou
     assert response.status_code == 200
     (action,) = response.json()["actions"]
     assert action["payload"].get("startsAt") is None
-    assert action["clarificationQuestions"][0]["field"] == "startsAt"
+    assert action["payload"].get("timezone") is None
+    fields = {q["field"] for q in action["clarificationQuestions"]}
+    assert fields == {"startsAt", "timezone"}
+
+
+def test_analyze_source_job_drops_action_when_no_active_agent_is_synchronized(monkeypatch, tmp_path):
+    """Contract §0.3: with no ACTIVE agent in this organization's synchronized
+    catalog, the service must return no executable action rather than invent one."""
+    registry = build_default_registry()
+    memory = MemoryStore()
+    llm = ScriptedLLM(
+        [
+            LLMTurn(
+                content=None,
+                tool_calls=[
+                    tool_call(
+                        "submit_call_analysis",
+                        {
+                            "agents": ["operations_agent"],
+                            "tasks": [
+                                {
+                                    "name": "Follow up",
+                                    "type": "regular_task",
+                                    "agent_name": "operations_agent",
+                                    "tool_name": "tasks.create_task",
+                                    "required_body": {"title": "Send the revised proposal"},
+                                }
+                            ],
+                            "summary": "The customer asked for a revised proposal.",
+                            "sentiment_analysis": {"score": {"positive": 50, "neutral": 40, "negative": 10}},
+                            "customer_intelligence": {"health_score": 70, "risk_level": "medium"},
+                            "pattern_detection": {},
+                        },
+                    )
+                ],
+            )
+        ]
+    )
+    app.dependency_overrides[get_registry] = lambda: registry
+    app.dependency_overrides[get_memory] = lambda: memory
+    app.dependency_overrides[get_llm_client] = lambda: llm
+    app.dependency_overrides[get_agent_catalog] = lambda: AgentCatalogStore(tmp_path / "empty_catalog.json")
+    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
+
+    response = TestClient(app).post(
+        "/api/v1/ai/jobs/analyze-source",
+        headers={"x-ai-actions-secret": "gateway-secret"},
+        json={
+            "jobId": "job-2",
+            "organizationId": "org-1",
+            "source": {"type": "ZOOM_MEETING", "id": "meeting-2"},
+            "context": {"transcript": {"text": "Please send the revised proposal."}},
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["actions"] == []
+    assert "patternDetection" in body["analysis"]
+    assert body["analysis"]["patternDetection"] == {}
 
 
 def test_analyze_source_job_requires_service_credential():
@@ -329,3 +413,85 @@ def test_chief_of_staff_reply_reads_backend_context_and_persists_response(monkey
     assert gateway.response["sourceMessageId"] == "message-1"
     assert gateway.response["content"] == "Two items need your attention today."
     assert [event[1]["status"] for event in gateway.events] == ["RUNNING", "COMPLETED"]
+
+
+def test_agent_catalog_event_upserts_and_then_routes_to_the_new_agent(monkeypatch, tmp_path):
+    catalog = AgentCatalogStore(tmp_path / "agent_catalog.json")
+    app.dependency_overrides[get_agent_catalog] = lambda: catalog
+    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/v1/ai/agents/events",
+        headers={"x-ai-actions-secret": "gateway-secret"},
+        json={
+            "schemaVersion": "1.0",
+            "eventId": "agent-66cc9bdfa847ea856c7b41a1-v3",
+            "eventType": "AGENT_UPSERTED",
+            "organizationId": "org-1",
+            "agent": {
+                "id": "66cc9bdfa847ea856c7b41a1",
+                "name": "Layla",
+                "type": "OPERATIONS",
+                "status": "ACTIVE",
+                "version": 3,
+            },
+            "occurredAt": "2026-09-12T10:00:00.000Z",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"eventId": "agent-66cc9bdfa847ea856c7b41a1-v3", "accepted": True}
+    active = catalog.get_active_agent("org-1", "OPERATIONS")
+    assert active is not None and active.name == "Layla" and active.version == 3
+
+
+def test_agent_catalog_event_disable_excludes_the_agent_from_routing(monkeypatch, tmp_path):
+    catalog = _seeded_catalog(tmp_path)  # version 1, ACTIVE
+    app.dependency_overrides[get_agent_catalog] = lambda: catalog
+    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/v1/ai/agents/events",
+        headers={"x-ai-actions-secret": "gateway-secret"},
+        json={
+            "eventId": "agent-66cc9bdfa847ea856c7b41a1-v2",
+            "eventType": "AGENT_DISABLED",
+            "organizationId": "org-1",
+            "agent": {"id": "66cc9bdfa847ea856c7b41a1", "name": "Layla", "type": "OPERATIONS", "status": "DISABLED", "version": 2},
+        },
+    )
+
+    assert response.status_code == 200
+    assert catalog.get_active_agent("org-1", "OPERATIONS") is None
+    # Retained for identity/history, just excluded from routing.
+    assert catalog.all_for_organization("org-1")[0].status == "DISABLED"
+
+
+def test_agent_catalog_event_ignores_a_stale_version_but_still_accepts(monkeypatch, tmp_path):
+    catalog = _seeded_catalog(tmp_path)  # version 1, ACTIVE
+    app.dependency_overrides[get_agent_catalog] = lambda: catalog
+    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/v1/ai/agents/events",
+        headers={"x-ai-actions-secret": "gateway-secret"},
+        json={
+            "eventId": "agent-66cc9bdfa847ea856c7b41a1-stale",
+            "eventType": "AGENT_DISABLED",
+            "organizationId": "org-1",
+            "agent": {"id": "66cc9bdfa847ea856c7b41a1", "name": "Layla", "type": "OPERATIONS", "status": "DISABLED", "version": 1},
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["accepted"] is True
+    # version 1 <= currently-applied version 1 - ignored, agent stays ACTIVE.
+    assert catalog.get_active_agent("org-1", "OPERATIONS") is not None
+
+
+def test_agent_catalog_event_requires_service_credential():
+    response = TestClient(app).post("/api/v1/ai/agents/events", json={})
+    assert response.status_code in {401, 503}

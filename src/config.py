@@ -21,6 +21,17 @@ class Settings(BaseSettings):
     ai_actions_shared_secret: str | None = None
     ai_service_timeout_seconds: float = 30.0
 
+    # Agent catalog synchronization (MVP API contract §0): a durable local read
+    # model of the Main Backend agent catalog, JSON-file backed for this MVP.
+    agent_catalog_store_path: str = "data/agent_catalog.json"
+    main_backend_agent_catalog_path: str = "/api/v1/ai-internal/agents"
+    agent_catalog_bootstrap_limit: int = 100
+    agent_catalog_reconcile_interval_seconds: float = 900.0
+    # Off by default: Main Backend has not shipped GET {main_backend_agent_catalog_path}
+    # yet. Flip on once it has, so this service isn't hitting a 404 on every startup
+    # and every reconciliation interval.
+    agent_catalog_auto_bootstrap: bool = False
+
     @property
     def llm_configured(self) -> bool:
         return bool(self.openai_api_key)

@@ -222,7 +222,7 @@ class HealthOut(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-AISourceType = Literal["CALL_AUDIO", "CALL_TRANSCRIPT", "ZOOM_MEETING", "GOOGLE_MEET", "CHAT_MESSAGE"]
+AISourceType = Literal["CALL_AUDIO", "CALL_TRANSCRIPT", "ZOOM_MEETING", "GOOGLE_MEET", "USER_MESSAGE"]
 
 
 class AIAgentRef(BaseModel):
@@ -283,6 +283,19 @@ class OrganizationContextIn(BaseModel):
     business_hours: dict[str, Any] = Field(default_factory=dict, alias="businessHours")
 
 
+class RequesterContextIn(BaseModel):
+    """Present when the source has an identifiable Main Backend user (meeting
+    organizer, CEO message sender). Its `timezone`, when valid, is Main Backend's
+    first choice when resolving `effectiveTimezone`."""
+
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    user_id: str | None = Field(default=None, alias="userId")
+    name: str | None = None
+    timezone: str | None = None
+    language: str | None = None
+
+
 class AnalysisContextIn(BaseModel):
     """Bounded context Main Backend prepares inline. The AI service must analyze this
     directly instead of calling back for source or organization data."""
@@ -293,13 +306,24 @@ class AnalysisContextIn(BaseModel):
     source: AISourceRef | None = None
     occurred_at: str | None = Field(default=None, alias="occurredAt")
     organization: OrganizationContextIn | None = None
+    requester: RequesterContextIn | None = None
+    # Main Backend's already-resolved default interpretation timezone (requester's
+    # IANA timezone, else organization's). Must be used as-is; never replaced with
+    # a hard-coded Asia/Dhaka, UTC, or this service's own server timezone.
+    effective_timezone: str | None = Field(default=None, alias="effectiveTimezone")
     meeting: MeetingContextIn | None = None
     transcript: TranscriptContextIn
 
 
 class SourceAnalysisJobRequest(BaseModel):
     """The analyze-source request body. Transcript/organization data arrives inline in
-    `context`; the AI service must not call back to the backend to fetch it."""
+    `context`; the AI service must not call back to the backend to fetch it.
+
+    There is deliberately no `agent` field: the Main Backend does not choose or
+    assign an AI agent. This service's master agent/orchestrator selects
+    `proposedByAgent` per action from its own synchronized catalog (see
+    `src/agent_catalog.py`).
+    """
 
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
@@ -307,7 +331,6 @@ class SourceAnalysisJobRequest(BaseModel):
     job_id: str = Field(alias="jobId", min_length=1, max_length=200)
     idempotency_key: str | None = Field(default=None, alias="idempotencyKey", max_length=200)
     organization_id: str = Field(alias="organizationId", min_length=1, max_length=200)
-    agent: ActionAgentRef
     source: AISourceRef
     context: AnalysisContextIn
     generated_at: str | None = Field(default=None, alias="generatedAt")
@@ -333,6 +356,10 @@ class ClarificationQuestionOut(BaseModel):
 
 
 class ProposedActionOut(BaseModel):
+    """Action-level `riskLevel` is deliberately not part of this schema - it isn't
+    persisted in the MVP action schema. Use `payload.priority` (CREATE_TASK) and
+    `analysis.customerIntelligence.riskLevel` instead."""
+
     model_config = ConfigDict(populate_by_name=True)
 
     action_id: str = Field(alias="actionId", max_length=200)
@@ -340,7 +367,6 @@ class ProposedActionOut(BaseModel):
     proposed_by_agent: ActionAgentRef = Field(alias="proposedByAgent")
     payload: dict[str, Any]
     confidence: float = Field(ge=0, le=1)
-    risk_level: str | None = Field(default=None, alias="riskLevel")
     evidence: list[EvidenceItemOut] = Field(default_factory=list)
     clarification_questions: list[ClarificationQuestionOut] | None = Field(default=None, alias="clarificationQuestions")
 
@@ -363,21 +389,43 @@ class CustomerIntelligenceSnapshot(BaseModel):
 
 
 class PatternDetectionSnapshot(BaseModel):
+    """Each signal is individually optional: a missing signal means "not
+    evaluated/not enough evidence"; `0` means it was evaluated and not detected.
+    Serialize with `exclude_none` so an unassessed signal is omitted, never a `0`."""
+
     model_config = ConfigDict(populate_by_name=True)
 
-    value_proposition: float = Field(alias="valueProposition")
-    pricing_objection: float = Field(alias="pricingObjection")
-    budget_approval: float = Field(alias="budgetApproval")
-    market_trends: float = Field(alias="marketTrends")
-    follow_up_requests: float = Field(alias="followUpRequests")
+    value_proposition: float | None = Field(default=None, alias="valueProposition", ge=0, le=100)
+    pricing_objection: float | None = Field(default=None, alias="pricingObjection", ge=0, le=100)
+    budget_approval: float | None = Field(default=None, alias="budgetApproval", ge=0, le=100)
+    market_trends: float | None = Field(default=None, alias="marketTrends", ge=0, le=100)
+    follow_up_requests: float | None = Field(default=None, alias="followUpRequests", ge=0, le=100)
+
+
+ClassifiedSegmentCategory = Literal["OBJECTION", "COMMITMENT", "ACTION_ITEM"]
+
+
+class ClassifiedSegmentOut(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str | None = None
+    category: ClassifiedSegmentCategory
+    text: str = Field(min_length=1, max_length=5_000)
+    speaker: str | None = None
+    start_time_seconds: float | None = Field(default=None, alias="startTimeSeconds")
+    end_time_seconds: float | None = Field(default=None, alias="endTimeSeconds")
+    confidence: float | None = Field(default=None, ge=0, le=1)
 
 
 class AnalysisSnapshotOut(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
+    summary: str = Field(default="", max_length=10_000)
+    overall_confidence: float | None = Field(default=None, alias="overallConfidence", ge=0, le=1)
     sentiment_analysis: SentimentAnalysisSnapshot = Field(alias="sentimentAnalysis")
     customer_intelligence: CustomerIntelligenceSnapshot = Field(alias="customerIntelligence")
     pattern_detection: PatternDetectionSnapshot = Field(alias="patternDetection")
+    classified_segments: list[ClassifiedSegmentOut] = Field(default_factory=list, alias="classifiedSegments", max_length=500)
 
 
 class SourceAnalysisJobResponse(BaseModel):
@@ -431,6 +479,47 @@ class RefineActionResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     action: ProposedActionOut
+
+
+# ---------------------------------------------------------------------------
+# /ai/agents/events - agent catalog synchronization (MVP API contract §0.2)
+# ---------------------------------------------------------------------------
+
+AgentSyncStatus = Literal["ACTIVE", "DISABLED"]
+AgentEventType = Literal["AGENT_UPSERTED", "AGENT_DISABLED", "AGENT_ACTIVATED"]
+
+
+class AgentEventPayloadIn(BaseModel):
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    id: str = Field(min_length=1, max_length=200)
+    name: str = Field(min_length=1, max_length=200)
+    image_url: str | None = Field(default=None, alias="imageUrl")
+    type: AgentCategory
+    status: AgentSyncStatus
+    version: int = Field(ge=1)
+
+
+class AgentEventRequest(BaseModel):
+    """One incremental Main Backend agent-catalog change. Physical delete is not
+    part of this contract - a frontend "delete" sends `AGENT_DISABLED` instead, and
+    reactivation sends `AGENT_ACTIVATED` for the same `agent.id`."""
+
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    schema_version: str = Field(default="1.0", alias="schemaVersion", min_length=1, max_length=20)
+    event_id: str = Field(alias="eventId", min_length=1, max_length=200)
+    event_type: AgentEventType = Field(alias="eventType")
+    organization_id: str = Field(alias="organizationId", min_length=1, max_length=200)
+    agent: AgentEventPayloadIn
+    occurred_at: str | None = Field(default=None, alias="occurredAt")
+
+
+class AgentEventResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    event_id: str = Field(alias="eventId")
+    accepted: bool
 
 
 # ---------------------------------------------------------------------------

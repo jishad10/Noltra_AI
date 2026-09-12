@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
+from src.agent_catalog import AgentCatalogEntry, AgentCatalogStore
 from src.ai_gateway import AIGatewayError, BackendAIGateway
 from src.briefing import generate_daily_briefing
 from src.call_analysis import RecordingAnalyzer, RecordingAnalysisResult
@@ -15,14 +16,17 @@ from src.llm import LLMClient
 from src.types import RequestContext
 
 from ..auth import require_ai_service
-from ..deps import get_llm_client, get_memory, get_registry
+from ..deps import get_agent_catalog, get_llm_client, get_memory, get_registry
 from ..deps import get_orchestrator
 from ..schemas import (
     ActionAgentRef,
+    AgentEventRequest,
+    AgentEventResponse,
     AIAgentRef,
     AgentHeartbeatRequest,
     AnalysisSnapshotOut,
     ClarificationQuestionOut,
+    ClassifiedSegmentOut,
     CustomerIntelligenceSnapshot,
     ExecutionResultRequest,
     ExecutiveBriefingJobOut,
@@ -41,6 +45,18 @@ from ..schemas import (
 )
 
 router = APIRouter(prefix="/api/v1/ai", tags=["ai gateway"])
+
+# Maps this service's internal specialist agents to the Main Backend AgentCategory
+# their proposals should be attributed to when picking a proposedByAgent from the
+# synchronized catalog (contract §0.3).
+_AGENT_NAME_TO_CATEGORY: dict[str, str] = {
+    "sales_agent": "SALES",
+    "operations_agent": "OPERATIONS",
+    "support_agent": "SUPPORT",
+    "marketing_agent": "MARKETING",
+    "strategy_agent": "STRATEGY",
+    "design_agent": "DESIGN",
+}
 
 _ISO_8601_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
 
@@ -119,13 +135,32 @@ def _message_text(context: dict[str, Any], message_id: str) -> tuple[str, str]:
     return message["content"].strip(), conversation_id
 
 
-def _task_to_action(job: SourceAnalysisJobRequest, task: Any, counters: dict[str, int], timezone: str | None) -> ProposedActionOut | None:
+def _select_proposed_by_agent(catalog: AgentCatalogStore, organization_id: str, internal_agent_name: str) -> ActionAgentRef | None:
+    """Section 0.3: select an ACTIVE agent from this organization's synchronized
+    catalog. Never invents an identity - if no suitable active agent exists yet
+    (e.g. the catalog hasn't been synchronized for this organization), the caller
+    must drop the action rather than fabricate one."""
+    category = _AGENT_NAME_TO_CATEGORY.get(internal_agent_name, "CUSTOM")
+    entry: AgentCatalogEntry | None = catalog.get_active_agent(organization_id, category) or catalog.get_any_active_agent(organization_id)
+    if entry is None:
+        return None
+    return ActionAgentRef(id=entry.id, name=entry.name, type=entry.type)
+
+
+def _task_to_action(
+    job: SourceAnalysisJobRequest,
+    task: Any,
+    counters: dict[str, int],
+    timezone: str | None,
+    catalog: AgentCatalogStore,
+) -> ProposedActionOut | None:
     """Translate one extracted task into a CREATE_TASK or SCHEDULE_MEETING action.
     Never fabricates a date: an unresolvable meeting time becomes a clarification
     question instead of a guess."""
     body = task.required_body
-    agent = ActionAgentRef(id=job.agent.id, name=job.agent.name, type=job.agent.type)
-    risk_level = task.risk_level.upper() if task.risk_level else None
+    agent = _select_proposed_by_agent(catalog, job.organization_id, task.agent_name)
+    if agent is None:
+        return None
 
     if task.tool_name == "tasks.create_task":
         due_date = body.get("due_date")
@@ -142,7 +177,6 @@ def _task_to_action(job: SourceAnalysisJobRequest, task: Any, counters: dict[str
             proposedByAgent=agent,
             payload={key: value for key, value in payload.items() if value is not None},
             confidence=0.8,
-            riskLevel=risk_level,
             evidence=[],
         )
 
@@ -152,27 +186,28 @@ def _task_to_action(job: SourceAnalysisJobRequest, task: Any, counters: dict[str
         if not platform:
             return None
         start_time = body.get("start_time")
+        resolved_timezone = body.get("timezone") or timezone
         counters["meeting"] += 1
         action_id = _action_id(job.job_id, "meeting", counters["meeting"])
         payload = {
             "platform": platform,
             "title": body["title"],
             "agenda": body.get("description"),
-            "timezone": body.get("timezone") or timezone or "UTC",
+            "timezone": resolved_timezone,
             "invitees": body.get("attendees", []),
             "reminderMinutesBeforeStart": body.get("reminder_minutes_before_start"),
             "sendBot": True,
         }
+        clarification_questions: list[ClarificationQuestionOut] = []
         if _is_strict_iso8601(start_time):
             duration = _duration_minutes(start_time, body.get("end_time", "")) or 30
             payload["startsAt"] = start_time
             payload["durationMinutes"] = duration
-            clarification_questions = None
         else:
             # The transcript mentioned a meeting but no exact absolute time could be
             # computed for it (e.g. it depends on info the caller didn't state) -
             # ask rather than invent a startsAt.
-            clarification_questions = [
+            clarification_questions.append(
                 ClarificationQuestionOut(
                     id="meeting-start-time",
                     field="startsAt",
@@ -180,16 +215,27 @@ def _task_to_action(job: SourceAnalysisJobRequest, task: Any, counters: dict[str
                     inputType="DATETIME",
                     required=True,
                 )
-            ]
+            )
+        if not resolved_timezone:
+            # Never hard-code a fallback timezone (contract §2/effectiveTimezone
+            # rule) - ask instead of guessing Asia/Dhaka, UTC, or anything else.
+            clarification_questions.append(
+                ClarificationQuestionOut(
+                    id="meeting-timezone",
+                    field="timezone",
+                    question="What IANA timezone should this meeting be scheduled in (e.g. America/New_York)?",
+                    inputType="TEXT",
+                    required=True,
+                )
+            )
         return ProposedActionOut(
             actionId=action_id,
             actionType="SCHEDULE_MEETING",
             proposedByAgent=agent,
             payload={key: value for key, value in payload.items() if value is not None},
-            confidence=0.88 if clarification_questions is None else 0.5,
-            riskLevel=risk_level,
+            confidence=0.88 if not clarification_questions else 0.5,
             evidence=[],
-            clarificationQuestions=clarification_questions,
+            clarificationQuestions=clarification_questions or None,
         )
 
     # CRM, email, support and reminder operations are deliberately never translated:
@@ -197,8 +243,10 @@ def _task_to_action(job: SourceAnalysisJobRequest, task: Any, counters: dict[str
     return None
 
 
-def _analysis_snapshot(result: RecordingAnalysisResult) -> AnalysisSnapshotOut:
+def _analysis_snapshot(result: RecordingAnalysisResult, overall_confidence: float | None) -> AnalysisSnapshotOut:
     return AnalysisSnapshotOut(
+        summary=result.summary,
+        overallConfidence=overall_confidence,
         sentimentAnalysis=SentimentAnalysisSnapshot(
             score=SentimentScoreOutV2(
                 positive=result.sentiment_analysis.positive,
@@ -217,12 +265,24 @@ def _analysis_snapshot(result: RecordingAnalysisResult) -> AnalysisSnapshotOut:
             marketTrends=result.pattern_detection.market_trends,
             followUpRequests=result.pattern_detection.follow_up_requests,
         ),
+        classifiedSegments=[
+            ClassifiedSegmentOut(
+                category=segment.category,
+                text=segment.text,
+                speaker=segment.speaker,
+                startTimeSeconds=segment.start_time_seconds,
+                endTimeSeconds=segment.end_time_seconds,
+                confidence=segment.confidence,
+            )
+            for segment in result.classified_segments
+        ],
     )
 
 
 @router.post(
     "/jobs/analyze-source",
     response_model=SourceAnalysisJobResponse,
+    response_model_exclude_none=True,
     dependencies=[Depends(require_ai_service)],
     summary="Analyze inline call/meeting context and return approval-gated action proposals",
 )
@@ -231,6 +291,7 @@ async def analyze_source_job(
     registry=Depends(get_registry),
     memory=Depends(get_memory),
     llm_client=Depends(get_llm_client),
+    catalog=Depends(get_agent_catalog),
 ) -> SourceAnalysisJobResponse:
     """Pure analysis: reads `context` inline and returns JSON only. This never calls
     back into the Main Backend - no job-event, proposal, or write callback is made."""
@@ -241,7 +302,11 @@ async def analyze_source_job(
     organization = payload.context.organization
     meeting = payload.context.meeting
     participants = (meeting.participants if meeting else None) or []
-    timezone = organization.timezone if organization else None
+    # Main Backend's resolved default interpretation timezone (requester's IANA
+    # timezone, else organization's) takes priority; the organization's own
+    # timezone is only a fallback for a request built before effectiveTimezone
+    # existed. Never a hard-coded default.
+    effective_timezone = payload.context.effective_timezone or (organization.timezone if organization else None)
     business_context = _as_prompt_context(organization.model_dump(by_alias=True, exclude_none=True)) if organization else ""
 
     analyzer = RecordingAnalyzer(registry, llm_client, memory)
@@ -253,18 +318,30 @@ async def analyze_source_job(
             participants=participants,
             occurred_at=payload.context.occurred_at,
             business_context=business_context,
+            effective_timezone=effective_timezone,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     counters = {"task": 0, "meeting": 0}
-    actions = [action for task in result.tasks if (action := _task_to_action(payload, task, counters, timezone)) is not None]
+    actions = [
+        action
+        for task in result.tasks
+        if (action := _task_to_action(payload, task, counters, effective_timezone, catalog)) is not None
+    ]
+
+    overall_confidence = result.overall_confidence
+    if overall_confidence is None and actions:
+        # Contract: "If omitted during rollout, Main Backend derives the mean
+        # action confidence when actions exist" - do that ourselves so the field
+        # is always meaningful when we can make it so.
+        overall_confidence = sum(action.confidence for action in actions) / len(actions)
 
     return SourceAnalysisJobResponse(
         requestId=payload.job_id,
         source=payload.source,
         actions=actions,
-        analysis=_analysis_snapshot(result),
+        analysis=_analysis_snapshot(result, overall_confidence),
     )
 
 
@@ -388,6 +465,7 @@ async def _resolve_clarification(llm_client: LLMClient, proposal, clarification)
 @router.post(
     "/actions/refine",
     response_model=RefineActionResponse,
+    response_model_exclude_none=True,
     dependencies=[Depends(require_ai_service)],
     summary="Resolve a clarification answer into a proposal's action payload",
 )
@@ -416,6 +494,36 @@ async def refine_action(
         clarificationQuestions=follow_ups or None,
     )
     return RefineActionResponse(action=action)
+
+
+@router.post(
+    "/agents/events",
+    response_model=AgentEventResponse,
+    dependencies=[Depends(require_ai_service)],
+    summary="Apply one incremental Main Backend agent catalog upsert/disable/activate event",
+)
+async def agent_catalog_event(
+    payload: AgentEventRequest,
+    catalog=Depends(get_agent_catalog),
+) -> AgentEventResponse:
+    """Contract §0.2. Always idempotent: a retried `eventId`, or an event whose
+    agent `version` is not newer than what's already applied, is accepted with no
+    change - Main Backend must always be able to safely retry delivery. This never
+    creates a brand-new agent identity anywhere but through this catalog sync path,
+    and a `DISABLED` agent stays in the catalog for identity/history but is
+    excluded from every future `proposedByAgent` selection."""
+    entry = AgentCatalogEntry(
+        id=payload.agent.id,
+        organization_id=payload.organization_id,
+        name=payload.agent.name,
+        type=payload.agent.type,
+        status=payload.agent.status,
+        version=payload.agent.version,
+        image_url=payload.agent.image_url,
+        updated_at=payload.occurred_at,
+    )
+    catalog.apply_event(payload.event_id, entry)
+    return AgentEventResponse(eventId=payload.event_id, accepted=True)
 
 
 @router.post(

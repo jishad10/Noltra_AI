@@ -1,18 +1,56 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from src.agent_catalog import AgentCatalogError, fetch_and_reconcile
+from src.config import settings
+
 from .routers import agents, ai_jobs, briefing, chat, health, memory, recordings, tools
 from .state import build_app_state
+
+logger = logging.getLogger(__name__)
+
+
+async def _reconcile_agent_catalog_periodically(app: FastAPI) -> None:
+    """Contract §0.1: reconcile "periodically", not just once at startup."""
+    while True:
+        await asyncio.sleep(settings.agent_catalog_reconcile_interval_seconds)
+        try:
+            count = await fetch_and_reconcile(app.state.noltra.agent_catalog)
+            logger.info("Agent catalog reconciled: %d agent(s).", count)
+        except AgentCatalogError as exc:
+            logger.warning("Agent catalog reconciliation skipped: %s", exc)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.noltra = build_app_state()
-    yield
+
+    # Gated behind agent_catalog_auto_bootstrap (off by default): Main Backend has
+    # not shipped the internal catalog endpoint yet, and this must never block
+    # startup or spam failures against a route that doesn't exist yet.
+    reconcile_task: asyncio.Task | None = None
+    if settings.agent_catalog_auto_bootstrap:
+        try:
+            count = await fetch_and_reconcile(app.state.noltra.agent_catalog)
+            logger.info("Agent catalog bootstrapped: %d agent(s).", count)
+        except AgentCatalogError as exc:
+            logger.warning("Agent catalog bootstrap skipped (will retry periodically): %s", exc)
+        reconcile_task = asyncio.create_task(_reconcile_agent_catalog_periodically(app))
+
+    try:
+        yield
+    finally:
+        if reconcile_task is not None:
+            reconcile_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reconcile_task
 
 
 app = FastAPI(

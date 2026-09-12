@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from src.agent_catalog import AgentCatalogStore
 from src.agents import AgentRunner
 from src.llm import LLMClient, OpenAIChatClient
 from src.memory import MemoryStore
@@ -16,6 +17,7 @@ class AppState:
     llm_client: LLMClient
     runner: AgentRunner
     orchestrator: Orchestrator
+    agent_catalog: AgentCatalogStore
 
 
 def build_app_state() -> AppState:
@@ -24,4 +26,5 @@ def build_app_state() -> AppState:
     llm_client = OpenAIChatClient()
     runner = AgentRunner(registry, llm_client)
     orchestrator = Orchestrator(registry, memory, llm_client)
-    return AppState(registry, memory, llm_client, runner, orchestrator)
+    agent_catalog = AgentCatalogStore()
+    return AppState(registry, memory, llm_client, runner, orchestrator, agent_catalog)

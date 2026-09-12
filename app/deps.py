@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from fastapi import Request
 
+from src.agent_catalog import AgentCatalogStore
 from src.agents import AgentRunner
 from src.llm import LLMClient
 from src.memory import MemoryStore
@@ -13,6 +14,10 @@ from .state import AppState
 
 def get_state(request: Request) -> AppState:
     return request.app.state.noltra
+
+
+def get_agent_catalog(request: Request) -> AgentCatalogStore:
+    return get_state(request).agent_catalog
 
 
 def get_registry(request: Request) -> ToolRegistry:

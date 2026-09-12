@@ -131,13 +131,18 @@ TASK EXTRACTION RULES
 DATE AND TIME RULES
 - Every `start_time`, `end_time`, and `due_date` value you output must be an absolute,
   strict ISO-8601 timestamp with a timezone offset or `Z` (e.g. "2026-09-15T15:00:00Z").
-  Compute it from the "Occurred at" reference time and the effective timezone stated
-  below, if one was given. Never output a relative phrase such as "tomorrow",
-  "next week", or a bare time such as "3 PM".
-- If no effective timezone was stated, or you cannot determine an exact absolute
-  date/time for a field with certainty even with one, omit that field entirely rather
-  than guessing. A human will be asked to clarify it instead. Never substitute a
-  timezone of your own (no hard-coded default, no UTC, no guess).
+  Compute it from the "Occurred at" reference time using this timezone precedence,
+  in order: (1) a timezone the transcript itself explicitly names for that specific
+  date/time, (2) the effective timezone stated below, if one was given. Never output
+  a relative phrase such as "tomorrow", "next week", or a bare time such as "3 PM".
+- Double-check the arithmetic yourself before answering: converting a local time to
+  UTC means subtracting that timezone's offset from UTC (a timezone at UTC+6 is 6
+  hours *ahead*, so 3:00 PM local is 09:00 UTC *that same day*, not 15:00 UTC).
+- If neither an explicit transcript timezone nor an effective timezone is available,
+  or you cannot determine an exact absolute date/time for a field with certainty even
+  with one, omit that field entirely rather than guessing. A human will be asked to
+  clarify it instead. Never substitute a timezone of your own (no hard-coded default,
+  no UTC, no guess).
 
 TOOLS AVAILABLE (tool_name (category): description. Fields. Required.)
 {_tool_catalog_text(tools)}

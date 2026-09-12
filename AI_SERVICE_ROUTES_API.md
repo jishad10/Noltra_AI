@@ -285,8 +285,12 @@ default `data/agent_catalog.json`) that it populates two ways:
   `GET {BACKEND_API_URL}{MAIN_BACKEND_AGENT_CATALOG_PATH}` (default path
   `/api/v1/ai-internal/agents`, paginated via `cursor`/`nextCursor`) with
   `x-ai-actions-secret`, at startup and every `AGENT_CATALOG_RECONCILE_INTERVAL_SECONDS`
-  (default 900s). **Off by default** (`AGENT_CATALOG_AUTO_BOOTSTRAP=false`) until
-  Main Backend ships that endpoint - flip it on once it has.
+  (default 900s). Reads `data.items`/`data.nextCursor` from the standard
+  `{success, data}` envelope. Enabled via `AGENT_CATALOG_AUTO_BOOTSTRAP=true` now
+  that Main Backend has shipped the endpoint. While this is `true`, the catalog is
+  not "ready" until the first bootstrap actually succeeds - `analyze-source` returns
+  a retryable `503` in the meantime instead of a misleadingly-empty `actions: []`,
+  since pre-existing agents may never have produced an incremental event.
 - **Incremental events** - Main Backend calls the route below on every agent
   create/update/disable/reactivate.
 
@@ -395,6 +399,10 @@ If no `ACTIVE` agent exists yet in the synchronized catalog for this organizatio
 (and category), the corresponding action is dropped entirely rather than sent with
 an invented `proposedByAgent` - send at least one `AGENT_UPSERTED` event (or wait
 for bootstrap) for an organization before expecting task/meeting proposals for it.
+This is distinct from a cold start: while `AGENT_CATALOG_AUTO_BOOTSTRAP=true` and
+the catalog has never completed a bootstrap, the route returns `503` (retryable)
+instead - an empty `actions: []` from this route always means "no action detected
+for organizations whose catalog is loaded", never "still loading".
 
 ### `POST /api/v1/ai/actions/refine`
 
@@ -406,15 +414,27 @@ answer is still incomplete - this endpoint is stateless, so every fact needed to
 resolve the answer must be present in `proposal` (its `payload`, `clarificationQuestions`,
 and accumulated `clarificationAnswers`); it never calls back into the Main Backend.
 
+`proposal.actionId` is optional. When it's absent, this service extracts it from
+`proposal.proposalId` (`{requestId}:{actionId}`) instead - it never guesses a `-001`
+sequence, since that breaks the moment a source produces more than one action of the
+same type. If neither is present and derivable, the request is rejected with `422`
+rather than resolved against a guessed id.
+
+Any date/time in the answer (e.g. "3:00 PM Asia/Dhaka") is converted to UTC by this
+service itself using the platform timezone database - never by asking the model to
+compute the arithmetic - so DST and offset math (a Dhaka UTC+6 3:00 PM is 09:00 UTC,
+not 15:00 UTC) is always correct regardless of what the model outputs.
+
 ```json
 // request
 {
   "requestId": "source-zoom_meeting-meeting-1",
   "proposal": {
     "id": "66dd9bdfa847ea856c7b41d2",
+    "proposalId": "source-zoom_meeting-meeting-1:source-zoom_meeting-meeting-1-meeting-002",
     "requestId": "source-zoom_meeting-meeting-1",
     "actionType": "SCHEDULE_MEETING",
-    "proposedByAgent": { "id": "operations-agent", "name": "Layla", "type": "OPERATIONS" },
+    "proposedByAgent": { "id": "66cc9bdfa847ea856c7b41a1", "name": "Layla", "type": "OPERATIONS" },
     "source": { "type": "ZOOM_MEETING", "id": "meeting-1" },
     "payload": { "platform": "ZOOM", "title": "Project follow-up meeting", "timezone": "Asia/Dhaka" },
     "clarificationQuestions": [
@@ -428,11 +448,11 @@ and accumulated `clarificationAnswers`); it never calls back into the Main Backe
 // response
 {
   "action": {
-    "actionId": "source-zoom_meeting-meeting-1-meeting-001",
+    "actionId": "source-zoom_meeting-meeting-1-meeting-002",
     "actionType": "SCHEDULE_MEETING",
-    "proposedByAgent": { "id": "operations-agent", "name": "Layla", "type": "OPERATIONS" },
+    "proposedByAgent": { "id": "66cc9bdfa847ea856c7b41a1", "name": "Layla", "type": "OPERATIONS" },
     "payload": {
-      "platform": "ZOOM", "title": "Project follow-up meeting", "startsAt": "2026-09-15T15:00:00.000Z",
+      "platform": "ZOOM", "title": "Project follow-up meeting", "startsAt": "2026-09-15T09:00:00.000Z",
       "durationMinutes": 30, "timezone": "Asia/Dhaka", "invitees": [], "sendBot": true
     },
     "confidence": 0.91,

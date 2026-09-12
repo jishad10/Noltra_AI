@@ -443,14 +443,17 @@ class SourceAnalysisJobResponse(BaseModel):
 
 
 class RefineProposalIn(BaseModel):
-    """The Main Backend proposal being refined. `actionId` is optional because the
-    shared contract's own example omits it; when absent the AI service reconstructs
-    the original deterministic id from `requestId` and `actionType`."""
+    """The Main Backend proposal being refined. `actionId` is optional: Main
+    Backend's own `proposalId` is formatted as `{requestId}:{actionId}`, so the
+    AI service extracts the exact `actionId` from it when `actionId` itself is
+    absent - it never reconstructs a guessed `-001` sequence, since that breaks
+    the moment a source produces more than one action of the same type."""
 
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     id: str | None = None
     action_id: str | None = Field(default=None, alias="actionId", max_length=200)
+    proposal_id: str | None = Field(default=None, alias="proposalId", max_length=400)
     request_id: str = Field(alias="requestId", min_length=1, max_length=200)
     action_type: ActionType = Field(alias="actionType")
     proposed_by_agent: ActionAgentRef = Field(alias="proposedByAgent")

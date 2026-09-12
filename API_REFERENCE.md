@@ -73,14 +73,20 @@ both. Only `CREATE_TASK` and `SCHEDULE_MEETING` actions are ever returned.
   "schemaVersion": "1.0",
   "jobId": "source-zoom_meeting-meeting-123",
   "organizationId": "org-123",
-  "agent": {"id": "operations-agent", "name": "Operations Agent", "type": "OPERATIONS"},
   "source": {"type": "ZOOM_MEETING", "id": "meeting-123"},
   "context": {
     "organization": {"timezone": "Asia/Dhaka"},
+    "effectiveTimezone": "Asia/Dhaka",
     "transcript": {"text": "..."}
   }
 }
 ```
+
+There is no `agent` field - Main Backend doesn't choose or assign one. Each
+returned action's `proposedByAgent` is a real Main Backend agent ObjectId (e.g.
+`"66cc9bdfa847ea856c7b41a1"`, never a semantic id like `"operations-agent"`),
+selected by this service from its synchronized agent catalog - see the "Agent
+catalog synchronization" section of `AI_SERVICE_ROUTES_API.md`.
 
 The backend owns all raw data, signed media URLs, approval records, and external
 execution - approving a proposal is the only thing that creates a Task or Meeting.

@@ -285,7 +285,39 @@ def test_analyze_source_job_requires_service_credential():
     assert response.status_code in {401, 503}
 
 
-def test_refine_action_resolves_a_clarified_meeting_time(monkeypatch):
+def test_analyze_source_job_returns_retryable_503_before_bootstrap_completes(monkeypatch, tmp_path):
+    """Existing agents may never have produced an incremental event - a cold start
+    with auto-bootstrap enabled must refuse rather than silently return `actions: []`
+    before the catalog has been loaded even once."""
+    catalog = AgentCatalogStore(tmp_path / "not_ready.json")
+    catalog.ready = False
+    app.dependency_overrides[get_agent_catalog] = lambda: catalog
+    # Not exercised (the 503 short-circuits before they'd be used), but FastAPI
+    # resolves every Depends() before the route body runs, so these still need a
+    # working override rather than falling through to the real app state.
+    app.dependency_overrides[get_registry] = lambda: build_default_registry()
+    app.dependency_overrides[get_memory] = lambda: MemoryStore()
+    app.dependency_overrides[get_llm_client] = lambda: ScriptedLLM([])
+    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
+    monkeypatch.setattr(settings, "agent_catalog_auto_bootstrap", True)
+
+    response = TestClient(app).post(
+        "/api/v1/ai/jobs/analyze-source",
+        headers={"x-ai-actions-secret": "gateway-secret"},
+        json={
+            "jobId": "job-3",
+            "organizationId": "org-1",
+            "source": {"type": "ZOOM_MEETING", "id": "meeting-3"},
+            "context": {"transcript": {"text": "Please send the revised proposal."}},
+        },
+    )
+
+    assert response.status_code == 503
+
+
+def test_refine_action_resolves_a_clarified_meeting_time_with_correct_utc_math(monkeypatch):
+    """Asia/Dhaka is UTC+6, so 3:00 PM local on 2026-09-15 is 09:00 UTC that same
+    day - the model must never be trusted to compute that arithmetic itself."""
     llm = ScriptedLLM(
         [
             LLMTurn(
@@ -294,7 +326,13 @@ def test_refine_action_resolves_a_clarified_meeting_time(monkeypatch):
                     tool_call(
                         "resolve_action_clarification",
                         {
-                            "payload_updates": {"startsAt": "2026-09-15T15:00:00.000Z"},
+                            "payload_updates": {},
+                            "date_time_resolution": {
+                                "field": "startsAt",
+                                "local_date": "2026-09-15",
+                                "local_time": "15:00:00",
+                                "timezone": "Asia/Dhaka",
+                            },
                             "resolved": True,
                             "clarification_questions": [],
                         },
@@ -313,9 +351,10 @@ def test_refine_action_resolves_a_clarified_meeting_time(monkeypatch):
             "requestId": "source-zoom_meeting-meeting-1",
             "proposal": {
                 "id": "66dd9bdfa847ea856c7b41d2",
+                "proposalId": "source-zoom_meeting-meeting-1:source-zoom_meeting-meeting-1-meeting-002",
                 "requestId": "source-zoom_meeting-meeting-1",
                 "actionType": "SCHEDULE_MEETING",
-                "proposedByAgent": {"id": "operations-agent", "name": "Layla", "type": "OPERATIONS"},
+                "proposedByAgent": {"id": "66cc9bdfa847ea856c7b41a1", "name": "Layla", "type": "OPERATIONS"},
                 "source": {"type": "ZOOM_MEETING", "id": "meeting-1"},
                 "payload": {"platform": "ZOOM", "title": "Project follow-up meeting", "timezone": "Asia/Dhaka"},
                 "clarificationQuestions": [
@@ -329,11 +368,39 @@ def test_refine_action_resolves_a_clarified_meeting_time(monkeypatch):
 
     assert response.status_code == 200
     action = response.json()["action"]
-    assert action["actionId"] == "source-zoom_meeting-meeting-1-meeting-001"
+    # actionId came from proposalId (no actionId field was sent) - never a guessed -001.
+    assert action["actionId"] == "source-zoom_meeting-meeting-1-meeting-002"
     assert action["actionType"] == "SCHEDULE_MEETING"
-    assert action["payload"]["startsAt"] == "2026-09-15T15:00:00.000Z"
+    assert action["proposedByAgent"] == {"id": "66cc9bdfa847ea856c7b41a1", "name": "Layla", "type": "OPERATIONS"}
+    assert action["payload"]["startsAt"] == "2026-09-15T09:00:00.000Z"
+    assert action["payload"]["timezone"] == "Asia/Dhaka"
     assert action["payload"]["durationMinutes"] == 30
     assert action.get("clarificationQuestions") is None
+
+
+def test_refine_action_rejects_when_no_action_id_or_proposal_id_is_sent(monkeypatch):
+    # Not exercised (rejected before it'd be used) but still resolved by FastAPI.
+    app.dependency_overrides[get_llm_client] = lambda: ScriptedLLM([])
+    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
+
+    response = TestClient(app).post(
+        "/api/v1/ai/actions/refine",
+        headers={"x-ai-actions-secret": "gateway-secret"},
+        json={
+            "requestId": "source-zoom_meeting-meeting-1",
+            "proposal": {
+                "requestId": "source-zoom_meeting-meeting-1",
+                "actionType": "SCHEDULE_MEETING",
+                "proposedByAgent": {"id": "66cc9bdfa847ea856c7b41a1", "name": "Layla", "type": "OPERATIONS"},
+                "payload": {"platform": "ZOOM", "title": "Project follow-up meeting"},
+                "clarificationQuestions": [],
+                "clarificationAnswers": {},
+            },
+            "clarification": {"questionId": "meeting-start-time", "answer": "3:00 PM"},
+        },
+    )
+
+    assert response.status_code == 422
 
 
 def test_refine_action_asks_again_when_the_answer_is_still_incomplete(monkeypatch):
@@ -365,9 +432,10 @@ def test_refine_action_asks_again_when_the_answer_is_still_incomplete(monkeypatc
         json={
             "requestId": "source-zoom_meeting-meeting-1",
             "proposal": {
+                "actionId": "source-zoom_meeting-meeting-1-meeting-001",
                 "requestId": "source-zoom_meeting-meeting-1",
                 "actionType": "SCHEDULE_MEETING",
-                "proposedByAgent": {"id": "operations-agent", "name": "Layla", "type": "OPERATIONS"},
+                "proposedByAgent": {"id": "66cc9bdfa847ea856c7b41a1", "name": "Layla", "type": "OPERATIONS"},
                 "payload": {"platform": "ZOOM", "title": "Project follow-up meeting", "timezone": "Asia/Dhaka"},
                 "clarificationQuestions": [
                     {"id": "meeting-start-time", "field": "startsAt", "question": "What time should the meeting start?", "inputType": "TIME", "required": True}

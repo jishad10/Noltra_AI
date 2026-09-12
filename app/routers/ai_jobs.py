@@ -12,7 +12,9 @@ from src.agent_catalog import AgentCatalogEntry, AgentCatalogStore
 from src.ai_gateway import AIGatewayError, BackendAIGateway
 from src.briefing import generate_daily_briefing
 from src.call_analysis import RecordingAnalyzer, RecordingAnalysisResult
+from src.config import settings
 from src.llm import LLMClient
+from src.timeutils import resolve_to_utc_iso8601
 from src.types import RequestContext
 
 from ..auth import require_ai_service
@@ -295,6 +297,13 @@ async def analyze_source_job(
 ) -> SourceAnalysisJobResponse:
     """Pure analysis: reads `context` inline and returns JSON only. This never calls
     back into the Main Backend - no job-event, proposal, or write callback is made."""
+    if settings.agent_catalog_auto_bootstrap and not catalog.ready:
+        # Existing agents may never have produced an incremental event - a cold
+        # start must not silently return an empty `actions: []` before the
+        # catalog has ever been loaded. Retryable: Main Backend should back off
+        # and retry rather than treat this as "no action detected".
+        raise HTTPException(status_code=503, detail="Agent catalog bootstrap has not completed yet. Retry shortly.")
+
     transcript = payload.context.transcript.text
     if not transcript.strip():
         raise HTTPException(status_code=422, detail="The supplied context has no transcript text.")
@@ -360,11 +369,34 @@ def _build_refine_tool_spec() -> dict[str, Any]:
                 "properties": {
                     "payload_updates": {
                         "type": "object",
-                        "description": "Fields to merge into the action payload. Any date/time value must be a strict ISO-8601 timestamp with an offset or Z.",
+                        "description": (
+                            "Non-date/time fields to merge into the action payload (e.g. title, platform, "
+                            "invitees). Never put startsAt/dueDate here - use date_time_resolution for those; "
+                            "this service computes the actual UTC timestamp itself, since exact timezone/DST "
+                            "arithmetic is not something you should compute."
+                        ),
+                    },
+                    "date_time_resolution": {
+                        "type": "object",
+                        "description": "Only present if this answer resolves a date/time field. Give the pieces you actually read - never combine them into a final timestamp yourself.",
+                        "properties": {
+                            "field": {"type": "string", "description": "Which payload field this resolves, e.g. 'startsAt' or 'dueDate'."},
+                            "local_date": {"type": "string", "description": "The local calendar date as YYYY-MM-DD, only if stated or unambiguously implied."},
+                            "local_time": {"type": "string", "description": "The local wall-clock time as HH:MM or HH:MM:SS (24-hour), only if stated."},
+                            "timezone": {
+                                "type": "string",
+                                "description": (
+                                    "The IANA timezone name (e.g. 'Asia/Dhaka'), ONLY if one was explicitly stated in this "
+                                    "answer or its question. Omit entirely otherwise - never guess or reuse one from memory; "
+                                    "the caller falls back to the action's already-known timezone on its own."
+                                ),
+                            },
+                        },
+                        "additionalProperties": False,
                     },
                     "resolved": {
                         "type": "boolean",
-                        "description": "True only if every previously missing required field for this action type is now filled in payload_updates.",
+                        "description": "True only if every previously missing required field for this action type is now filled (via payload_updates or date_time_resolution).",
                     },
                     "clarification_questions": {
                         "type": "array",
@@ -402,8 +434,10 @@ async def _resolve_clarification(llm_client: LLMClient, proposal, clarification)
     system = (
         "You resolve outstanding clarification questions for a proposed "
         f"{proposal.action_type} action so it can be finalized. Never fabricate a date, "
-        "time, or timezone the user did not actually state; ask a follow-up question "
-        "for anything still missing or ambiguous instead."
+        "time, or timezone the user did not actually state, and never compute a final UTC "
+        "timestamp yourself - extract only the local date, local time, and an explicitly "
+        "stated timezone as separate pieces; the caller converts them deterministically. "
+        "Ask a follow-up question for anything still missing or ambiguous instead."
     )
     user_message = json.dumps(
         {
@@ -424,12 +458,28 @@ async def _resolve_clarification(llm_client: LLMClient, proposal, clarification)
         raise HTTPException(status_code=502, detail="The model did not return a clarification resolution.")
 
     args = turn.tool_calls[0].arguments
-    updates = args.get("payload_updates") or {}
-    # A date/time field that isn't strict ISO-8601 is dropped rather than trusted -
-    # this is the one place a hallucinated date could otherwise slip into a payload.
+    updates = dict(args.get("payload_updates") or {})
+    # A date/time field is never trusted from payload_updates directly - the only
+    # way one can end up in the merged payload is the deterministic conversion
+    # below, so strip out anything the model tried to compute itself here.
     for field in _DATETIME_FIELDS:
-        if field in updates and not _is_strict_iso8601(updates[field]):
-            updates.pop(field)
+        updates.pop(field, None)
+
+    resolution = args.get("date_time_resolution") or {}
+    target_field = resolution.get("field")
+    if target_field in _DATETIME_FIELDS:
+        # Precedence: an explicit timezone in *this* answer wins; otherwise fall
+        # back to the timezone the action was already carrying (itself originally
+        # resolved from context.effectiveTimezone when the action was proposed).
+        # The organization timezone is never consulted here - refine is stateless
+        # and never re-fetches it - so a caller with only that left must resend a
+        # payload.timezone for this to resolve.
+        timezone_name = resolution.get("timezone") or proposal.payload.get("timezone")
+        resolved_at = resolve_to_utc_iso8601(resolution.get("local_date"), resolution.get("local_time"), timezone_name)
+        if resolved_at:
+            updates[target_field] = resolved_at
+            if resolution.get("timezone"):
+                updates["timezone"] = resolution["timezone"]
 
     merged_payload = {**proposal.payload, **{k: v for k, v in updates.items() if v is not None}}
     if proposal.action_type == "SCHEDULE_MEETING":
@@ -462,6 +512,22 @@ async def _resolve_clarification(llm_client: LLMClient, proposal, clarification)
     return merged_payload, resolved, follow_ups
 
 
+def _resolve_proposal_action_id(proposal) -> str:
+    """Extract the exact original `actionId` - from `proposal.actionId` when sent,
+    else parsed out of `proposal.proposalId` (`{requestId}:{actionId}`). Never
+    guesses a `-001` sequence: that silently mis-targets the wrong action the
+    moment a source produces more than one CREATE_TASK or SCHEDULE_MEETING."""
+    if proposal.action_id:
+        return proposal.action_id
+    prefix = f"{proposal.request_id}:"
+    if proposal.proposal_id and proposal.proposal_id.startswith(prefix) and len(proposal.proposal_id) > len(prefix):
+        return proposal.proposal_id[len(prefix):]
+    raise HTTPException(
+        status_code=422,
+        detail="Could not determine the original actionId: send proposal.actionId, or proposal.proposalId formatted as '{requestId}:{actionId}'.",
+    )
+
+
 @router.post(
     "/actions/refine",
     response_model=RefineActionResponse,
@@ -477,7 +543,7 @@ async def refine_action(
     request's `proposal` (payload + accumulated clarificationAnswers). Preserves the
     original actionId/actionType and never calls back into the Main Backend."""
     proposal = payload.proposal
-    action_id = proposal.action_id or _action_id(proposal.request_id, "task" if proposal.action_type == "CREATE_TASK" else "meeting", 1)
+    action_id = _resolve_proposal_action_id(proposal)
 
     try:
         merged_payload, resolved, follow_ups = await _resolve_clarification(llm_client, proposal, payload.clarification)

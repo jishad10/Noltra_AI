@@ -14,6 +14,12 @@ Two ways this store gets populated:
 
 Both paths funnel through the same idempotent, version-checked upsert, so it does
 not matter which one observes a change first.
+
+Scope note: a single JSON file is only correct for a single AI Backend instance.
+If this service is ever run as multiple replicas (or on an ephemeral filesystem),
+replace this with a shared, durable store (Postgres/Mongo table, Redis) behind the
+same `AgentCatalogStore` interface - `reconcile()`, `apply_event()`,
+`get_active_agent()` - so every instance routes against the same catalog version.
 """
 
 from __future__ import annotations
@@ -64,6 +70,12 @@ class AgentCatalogStore:
         self._entries: dict[tuple[str, str], AgentCatalogEntry] = {}
         self._processed_event_ids: set[str] = set()
         self._load()
+        # True unless something explicitly marks it False. A deployment that never
+        # enables bootstrap (relying on incremental events alone) is "ready" from
+        # the start; one that does enable it flips this False until the first
+        # bootstrap succeeds, so routes can refuse to serve a misleadingly-empty
+        # `actions: []` before existing agents have ever been synchronized.
+        self.ready: bool = True
 
     def _load(self) -> None:
         if not self._path.exists():

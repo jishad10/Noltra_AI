@@ -21,8 +21,10 @@ async def _reconcile_agent_catalog_periodically(app: FastAPI) -> None:
     """Contract §0.1: reconcile "periodically", not just once at startup."""
     while True:
         await asyncio.sleep(settings.agent_catalog_reconcile_interval_seconds)
+        catalog = app.state.noltra.agent_catalog
         try:
-            count = await fetch_and_reconcile(app.state.noltra.agent_catalog)
+            count = await fetch_and_reconcile(catalog)
+            catalog.ready = True  # covers a later reconcile succeeding after startup's failed
             logger.info("Agent catalog reconciled: %d agent(s).", count)
         except AgentCatalogError as exc:
             logger.warning("Agent catalog reconciliation skipped: %s", exc)
@@ -32,16 +34,22 @@ async def _reconcile_agent_catalog_periodically(app: FastAPI) -> None:
 async def lifespan(app: FastAPI):
     app.state.noltra = build_app_state()
 
-    # Gated behind agent_catalog_auto_bootstrap (off by default): Main Backend has
-    # not shipped the internal catalog endpoint yet, and this must never block
-    # startup or spam failures against a route that doesn't exist yet.
+    # Gated behind agent_catalog_auto_bootstrap (off by default until Main Backend
+    # ships the internal catalog endpoint): this must never block startup, but
+    # while it's enabled, `catalog.ready` stays False until the first bootstrap
+    # actually succeeds - existing agents may never have produced an incremental
+    # event, so analyze-source must refuse (503, retryable) rather than silently
+    # return an empty `actions: []` before they've been loaded even once.
     reconcile_task: asyncio.Task | None = None
     if settings.agent_catalog_auto_bootstrap:
+        catalog = app.state.noltra.agent_catalog
+        catalog.ready = False
         try:
-            count = await fetch_and_reconcile(app.state.noltra.agent_catalog)
+            count = await fetch_and_reconcile(catalog)
+            catalog.ready = True
             logger.info("Agent catalog bootstrapped: %d agent(s).", count)
         except AgentCatalogError as exc:
-            logger.warning("Agent catalog bootstrap skipped (will retry periodically): %s", exc)
+            logger.warning("Agent catalog bootstrap failed - analyze-source will 503 until it succeeds: %s", exc)
         reconcile_task = asyncio.create_task(_reconcile_agent_catalog_periodically(app))
 
     try:

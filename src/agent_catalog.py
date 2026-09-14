@@ -49,7 +49,12 @@ class AgentCatalogError(RuntimeError):
 @dataclass
 class AgentCatalogEntry:
     id: str
-    organization_id: str
+    # None means "not scoped to one organization": the confirmed live contract
+    # of GET {main_backend_agent_catalog_path} (§0.1) returns agent rows with no
+    # organizationId field and takes no org filter, so every bootstrapped agent
+    # is available to any organization. Incremental events (§0.2) do carry a
+    # real organizationId and keep that entry scoped to it as before.
+    organization_id: str | None
     name: str
     type: str
     status: str
@@ -139,30 +144,38 @@ class AgentCatalogStore:
             self._save_locked()
 
     def get_active_agent(self, organization_id: str, agent_type: str) -> AgentCatalogEntry | None:
-        """The best-matching ACTIVE agent of `agent_type` for this organization."""
+        """The best-matching ACTIVE agent of `agent_type` for this organization.
+
+        An entry with `organization_id is None` (unscoped, from bootstrap) matches
+        every organization; see the field comment on `AgentCatalogEntry`.
+        """
         with self._lock:
             for entry in self._entries.values():
-                if entry.organization_id == organization_id and entry.status == "ACTIVE" and entry.type == agent_type:
+                if entry.organization_id in (None, organization_id) and entry.status == "ACTIVE" and entry.type == agent_type:
                     return entry
         return None
 
     def get_any_active_agent(self, organization_id: str) -> AgentCatalogEntry | None:
         with self._lock:
             for entry in self._entries.values():
-                if entry.organization_id == organization_id and entry.status == "ACTIVE":
+                if entry.organization_id in (None, organization_id) and entry.status == "ACTIVE":
                     return entry
         return None
 
     def all_for_organization(self, organization_id: str) -> list[AgentCatalogEntry]:
         with self._lock:
-            return [entry for entry in self._entries.values() if entry.organization_id == organization_id]
+            return [entry for entry in self._entries.values() if entry.organization_id in (None, organization_id)]
 
 
 def _entry_from_bootstrap_item(item: dict[str, Any]) -> AgentCatalogEntry | None:
     try:
+        raw_org_id = item.get("organizationId")
         return AgentCatalogEntry(
             id=str(item["id"]),
-            organization_id=str(item["organizationId"]),
+            # Confirmed live: the catalog endpoint's rows carry no organizationId
+            # (and it takes no org filter), so a missing value here means
+            # "unscoped", not a malformed row - do not drop the row for it.
+            organization_id=str(raw_org_id) if raw_org_id is not None else None,
             name=str(item["name"]),
             type=str(item["type"]),
             status=str(item.get("status", "ACTIVE")),

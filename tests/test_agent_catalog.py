@@ -85,6 +85,40 @@ async def test_fetch_and_reconcile_pages_until_next_cursor_is_null(monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_fetch_and_reconcile_accepts_rows_with_no_organization_id(monkeypatch, tmp_path):
+    """Main Backend's live GET {main_backend_agent_catalog_path} contract (confirmed
+    against the deployed Swagger doc) returns agent rows with no `organizationId`
+    field at all and takes no org filter. A row missing that field must still be
+    kept - as an org-unscoped entry - not silently dropped."""
+    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
+    page = {
+        "success": True,
+        "data": {
+            "items": [
+                {"id": "6aa51d709e98784ad5265269", "name": "Vizzy", "type": "OPERATIONS", "status": "ACTIVE", "version": 1},
+            ],
+            "nextCursor": None,
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=page)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://backend.example")
+    monkeypatch.setattr(settings, "backend_api_url", "https://backend.example")
+    store = AgentCatalogStore(tmp_path / "catalog.json")
+
+    count = await fetch_and_reconcile(store, client=client)
+    await client.aclose()
+
+    assert count == 1
+    agent = store.get_active_agent("any-org-id", "OPERATIONS")
+    assert agent is not None
+    assert agent.id == "6aa51d709e98784ad5265269"
+    assert agent.name == "Vizzy"
+
+
+@pytest.mark.asyncio
 async def test_fetch_and_reconcile_raises_without_a_configured_secret(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "ai_actions_shared_secret", None)
     store = AgentCatalogStore(tmp_path / "catalog.json")

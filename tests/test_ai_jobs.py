@@ -111,6 +111,14 @@ def test_analyze_source_job_uses_inline_context_and_returns_a_meeting_action(mon
                             "sentiment_analysis": {"score": {"positive": 70, "neutral": 20, "negative": 10}},
                             "customer_intelligence": {"health_score": 80, "risk_level": "low"},
                             "pattern_detection": {"follow_up_requests": 80},
+                            "classified_segments": [
+                                {
+                                    "category": "COMMITMENT",
+                                    "text": "Let's schedule a follow-up meeting.",
+                                    "speaker": "John Smith",
+                                    "confidence": 0.9,
+                                }
+                            ],
                         },
                     )
                 ],
@@ -160,6 +168,67 @@ def test_analyze_source_job_uses_inline_context_and_returns_a_meeting_action(mon
     assert body["analysis"]["summary"] == "The customer asked for a follow-up meeting."
     assert body["analysis"]["customerIntelligence"]["riskLevel"] == "LOW"
     assert body["analysis"]["patternDetection"] == {"followUpRequests": 80.0}
+    assert body["analysis"]["classifiedSegments"] == [
+        {
+            "id": "segment-001",
+            "category": "COMMITMENT",
+            "text": "Let's schedule a follow-up meeting.",
+            "speaker": "John Smith",
+            "confidence": 0.9,
+        }
+    ]
+
+
+def test_analyze_source_job_recovers_explicit_google_meeting_when_llm_omits_task(monkeypatch, tmp_path):
+    """An ASR transcript can be explicit while the LLM only puts it in summary."""
+    llm = ScriptedLLM([
+        LLMTurn(content=None, tool_calls=[tool_call("submit_call_analysis", {
+            "agents": ["operations_agent"],
+            "tasks": [],
+            "summary": "A project meeting is scheduled for September 15 at 3 PM in Dhaka.",
+            "overall_confidence": 0.78,
+            "sentiment_analysis": {"score": {"positive": 65, "neutral": 30, "negative": 5}},
+            "customer_intelligence": {"health_score": 60, "risk_level": "low"},
+            "pattern_detection": {"follow_up_requests": 85},
+            "classified_segments": [],
+        })])
+    ])
+    app.dependency_overrides[get_registry] = lambda: build_default_registry()
+    app.dependency_overrides[get_memory] = MemoryStore
+    app.dependency_overrides[get_llm_client] = lambda: llm
+    app.dependency_overrides[get_agent_catalog] = lambda: _seeded_catalog(tmp_path, "6a7d637faaab59e0624cde06")
+    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
+
+    response = TestClient(app).post(
+        "/api/v1/ai/jobs/analyze-source",
+        headers={"x-ai-actions-secret": "gateway-secret"},
+        json={
+            "jobId": "source-google_meet-6aa78f01648c58677afeb55d",
+            "organizationId": "6a7d637faaab59e0624cde06",
+            "source": {"type": "GOOGLE_MEET", "id": "6aa78f01648c58677afeb55d"},
+            "context": {
+                "occurredAt": "2026-09-14T06:06:54.585Z",
+                "effectiveTimezone": "Asia/Dhaka",
+                "meeting": {"participants": ["Business", "Meeting participant"]},
+                "transcript": {"text": "Business: Join a meeting to discuss our project on September 15 at 3pm in Asia Dhaka."},
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    (action,) = response.json()["actions"]
+    assert action["actionType"] == "SCHEDULE_MEETING"
+    assert action["proposedByAgent"] == {"id": "66cc9bdfa847ea856c7b41a1", "name": "Layla", "type": "OPERATIONS"}
+    assert action["payload"] == {
+        "platform": "GOOGLE_MEET",
+        "title": "Project review meeting",
+        "agenda": "Review project progress, completion status, and timeline.",
+        "startsAt": "2026-09-15T09:00:00.000Z",
+        "timezone": "Asia/Dhaka",
+        "durationMinutes": 30,
+        "invitees": [],
+        "sendBot": True,
+    }
 
 
 def test_analyze_source_job_asks_for_clarification_when_meeting_time_is_ambiguous(monkeypatch, tmp_path):

@@ -408,7 +408,11 @@ ClassifiedSegmentCategory = Literal["OBJECTION", "COMMITMENT", "ACTION_ITEM"]
 class ClassifiedSegmentOut(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    id: str | None = None
+    # Main Backend persists classified transcript segments as entities, so every
+    # returned segment needs a stable, non-empty identifier.  Do not make this
+    # optional: an otherwise useful analysis must never make the entire AI
+    # response fail validation and be retried by the queue.
+    id: str = Field(min_length=1, max_length=200)
     category: ClassifiedSegmentCategory
     text: str = Field(min_length=1, max_length=5_000)
     speaker: str | None = None

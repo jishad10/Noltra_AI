@@ -62,6 +62,18 @@ _AGENT_NAME_TO_CATEGORY: dict[str, str] = {
 
 _ISO_8601_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
 
+_MONTH_NUMBER = {
+    "january": 1, "february": 2, "march": 3, "april": 4,
+    "may": 5, "june": 6, "july": 7, "august": 8,
+    "september": 9, "october": 10, "november": 11, "december": 12,
+}
+_MONTH_DATE_RE = re.compile(
+    r"\b(?:" + "|".join(_MONTH_NUMBER) + r")\s+(\d{1,2})\b|\b(\d{1,2})\s+(?:"
+    + "|".join(_MONTH_NUMBER) + r")\b",
+    re.IGNORECASE,
+)
+_TIME_RE = re.compile(r"\b(\d{1,2})(?:\s*:\s*(\d{2}))?\s*([ap])\.?m\.?\b", re.IGNORECASE)
+
 REFINE_TOOL_NAME = "resolve_action_clarification"
 
 
@@ -245,6 +257,71 @@ def _task_to_action(
     return None
 
 
+def _explicit_meeting_fallback(
+    job: SourceAnalysisJobRequest,
+    transcript: str,
+    counters: dict[str, int],
+    timezone: str | None,
+    catalog: AgentCatalogStore,
+) -> ProposedActionOut | None:
+    """Recover an explicit meeting when the LLM omitted its task record.
+
+    The guard intentionally requires a meeting reference, month/day, AM/PM time,
+    effective timezone, and a real ACTIVE backend agent. It never guesses from a
+    relative or ambiguous phrase.
+    """
+    if job.source.type not in {"GOOGLE_MEET", "ZOOM_MEETING"} or not timezone:
+        return None
+    normalized = " ".join(transcript.split())
+    if not re.search(r"\b(meet|meeting|join)\b", normalized, re.IGNORECASE):
+        return None
+    date_match = _MONTH_DATE_RE.search(normalized)
+    time_match = _TIME_RE.search(normalized)
+    if not date_match or not time_match:
+        return None
+    month_name = next((name for name in _MONTH_NUMBER if re.search(rf"\b{name}\b", date_match.group(0), re.IGNORECASE)), None)
+    day_text = date_match.group(1) or date_match.group(2)
+    if not month_name or not day_text:
+        return None
+    try:
+        occurred = datetime.fromisoformat((job.context.occurred_at or "").replace("Z", "+00:00"))
+        day = int(day_text)
+        hour = int(time_match.group(1))
+        minute = int(time_match.group(2) or 0)
+        if not 1 <= hour <= 12 or not 0 <= minute <= 59:
+            return None
+        hour = (hour % 12) + (12 if time_match.group(3).lower() == "p" else 0)
+        local_date = f"{occurred.year:04d}-{_MONTH_NUMBER[month_name]:02d}-{day:02d}"
+        starts_at = resolve_to_utc_iso8601(local_date, f"{hour:02d}:{minute:02d}:00", timezone)
+    except ValueError:
+        return None
+    if starts_at is None:
+        return None
+
+    agent = _select_proposed_by_agent(catalog, job.organization_id, "operations_agent")
+    if agent is None:
+        return None
+    counters["meeting"] += 1
+    project = bool(re.search(r"\bproject\b", normalized, re.IGNORECASE))
+    return ProposedActionOut(
+        actionId=_action_id(job.job_id, "meeting", counters["meeting"]),
+        actionType="SCHEDULE_MEETING",
+        proposedByAgent=agent,
+        payload={
+            "platform": "GOOGLE_MEET" if job.source.type == "GOOGLE_MEET" else "ZOOM",
+            "title": "Project review meeting" if project else "Meeting",
+            "agenda": "Review project progress, completion status, and timeline." if project else "Discuss the meeting topics from the transcript.",
+            "startsAt": starts_at,
+            "timezone": timezone,
+            "durationMinutes": 30,
+            "invitees": [],
+            "sendBot": True,
+        },
+        confidence=0.88,
+        evidence=[],
+    )
+
+
 def _analysis_snapshot(result: RecordingAnalysisResult, overall_confidence: float | None) -> AnalysisSnapshotOut:
     return AnalysisSnapshotOut(
         summary=result.summary,
@@ -269,6 +346,10 @@ def _analysis_snapshot(result: RecordingAnalysisResult, overall_confidence: floa
         ),
         classifiedSegments=[
             ClassifiedSegmentOut(
+                # The LLM does not own backend-facing segment identifiers.  A
+                # deterministic id keeps retries idempotent while ensuring the
+                # Main Backend's classified-segment contract is always met.
+                id=f"segment-{index:03d}",
                 category=segment.category,
                 text=segment.text,
                 speaker=segment.speaker,
@@ -276,7 +357,7 @@ def _analysis_snapshot(result: RecordingAnalysisResult, overall_confidence: floa
                 endTimeSeconds=segment.end_time_seconds,
                 confidence=segment.confidence,
             )
-            for segment in result.classified_segments
+            for index, segment in enumerate(result.classified_segments, start=1)
         ],
     )
 
@@ -338,6 +419,10 @@ async def analyze_source_job(
         for task in result.tasks
         if (action := _task_to_action(payload, task, counters, effective_timezone, catalog)) is not None
     ]
+    if not any(action.action_type == "SCHEDULE_MEETING" for action in actions):
+        fallback = _explicit_meeting_fallback(payload, transcript, counters, effective_timezone, catalog)
+        if fallback is not None:
+            actions.append(fallback)
 
     overall_confidence = result.overall_confidence
     if overall_confidence is None and actions:

@@ -34,8 +34,7 @@ async def _reconcile_agent_catalog_periodically(app: FastAPI) -> None:
 async def lifespan(app: FastAPI):
     app.state.noltra = build_app_state()
 
-    # Gated behind agent_catalog_auto_bootstrap (off by default until Main Backend
-    # ships the internal catalog endpoint): this must never block startup, but
+    # Gated behind agent_catalog_auto_bootstrap: this must never block startup, but
     # while it's enabled, `catalog.ready` stays False until the first bootstrap
     # actually succeeds - existing agents may never have produced an incremental
     # event, so analyze-source must refuse (503, retryable) rather than silently

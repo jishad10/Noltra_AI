@@ -27,10 +27,12 @@ class Settings(BaseSettings):
     main_backend_agent_catalog_path: str = "/api/v1/ai-internal/agents"
     agent_catalog_bootstrap_limit: int = 100
     agent_catalog_reconcile_interval_seconds: float = 900.0
-    # Off by default: Main Backend has not shipped GET {main_backend_agent_catalog_path}
-    # yet. Flip on once it has, so this service isn't hitting a 404 on every startup
-    # and every reconciliation interval.
-    agent_catalog_auto_bootstrap: bool = False
+    # Main Backend owns agent identities.  Bootstrap is on by default so a fresh
+    # AI Backend instance loads existing ACTIVE agents before it analyzes a
+    # source; otherwise action proposals would be silently dropped because no
+    # valid proposedByAgent can be selected.  Deployments can still explicitly
+    # disable it only while their catalog endpoint is unavailable.
+    agent_catalog_auto_bootstrap: bool = True
 
     @property
     def llm_configured(self) -> bool:

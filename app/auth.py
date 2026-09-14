@@ -69,10 +69,27 @@ def get_current_user(credentials: HTTPAuthorizationCredentials | None = Depends(
     )
 
 
-def require_ai_service(x_ai_actions_secret: str | None = Header(default=None)) -> None:
-    """Authenticate trusted backend-to-AI traffic without accepting a user JWT."""
+@dataclass(frozen=True)
+class AuthenticatedService:
+    service_name: str = "ai-service"
+
+
+def require_ai_service(
+    x_ai_actions_secret: str | None = Header(default=None),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> AuthenticatedService | AuthenticatedUser:
+    """Authenticate trusted backend-to-AI traffic: either the AI-service shared secret
+    (X-AI-Actions-Secret) or a user JWT, validated the same way as get_current_user.
+    """
     configured = settings.ai_actions_shared_secret
-    if not configured:
-        raise HTTPException(status_code=503, detail="AI_ACTIONS_SHARED_SECRET is not configured on this server.")
-    if not x_ai_actions_secret or not hmac.compare_digest(x_ai_actions_secret, configured):
-        raise HTTPException(status_code=401, detail="Invalid AI service credential.")
+    if x_ai_actions_secret:
+        if not configured:
+            raise HTTPException(status_code=503, detail="AI_ACTIONS_SHARED_SECRET is not configured on this server.")
+        if not hmac.compare_digest(x_ai_actions_secret, configured):
+            raise HTTPException(status_code=401, detail="Invalid AI service credential.")
+        return AuthenticatedService()
+
+    if credentials is not None and credentials.credentials.strip():
+        return get_current_user(credentials)
+
+    raise HTTPException(status_code=401, detail="Missing AI service credential or bearer token.")

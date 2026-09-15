@@ -4,6 +4,12 @@ Base URL: `{AI_SERVICE_URL}`
 
 This file contains only routes exposed by this repository under `app/routers`.
 
+> For the Main Backend integration routes (`/api/v1/ai/jobs/analyze-source`,
+> `/api/v1/ai/actions/refine`, `/api/v1/ai/agents/events`), the authoritative
+> reference is [AI_BACKEND_INTEGRATION_API.md](AI_BACKEND_INTEGRATION_API.md).
+> Those three routes accept only `x-ai-actions-secret`; the sections for them below
+> predate the reviewed contract.
+
 ## Authentication
 
 | Route group | Required header |

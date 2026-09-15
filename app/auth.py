@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import jwt
 from fastapi import Depends, Header, HTTPException
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 
 from src.config import settings
 
@@ -72,6 +72,28 @@ def get_current_user(credentials: HTTPAuthorizationCredentials | None = Depends(
 @dataclass(frozen=True)
 class AuthenticatedService:
     service_name: str = "ai-service"
+
+
+# Registered as an OpenAPI API-key scheme so Swagger offers the header in "Authorize".
+ai_service_secret_scheme = APIKeyHeader(name="x-ai-actions-secret", auto_error=False)
+
+
+def require_service_secret(secret: str | None = Depends(ai_service_secret_scheme)) -> AuthenticatedService:
+    """Main Backend -> AI Backend contract routes (analyze-source, refine, agent events).
+
+    Only the shared service secret is accepted - never a user JWT - because these
+    routes change what the AI proposes and which agents it attributes work to.
+    Every failure is a 401/403, which Main Backend treats as permanent until the
+    configuration is fixed (contract §11).
+    """
+    configured = settings.ai_actions_shared_secret
+    if not configured:
+        raise HTTPException(status_code=401, detail="AI_ACTIONS_SHARED_SECRET is not configured on the AI Backend.")
+    if not secret:
+        raise HTTPException(status_code=401, detail="Missing x-ai-actions-secret header.")
+    if not hmac.compare_digest(secret.encode(), configured.encode()):
+        raise HTTPException(status_code=403, detail="Invalid AI service credential.")
+    return AuthenticatedService()
 
 
 def require_ai_service(

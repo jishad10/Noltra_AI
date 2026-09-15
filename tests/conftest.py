@@ -21,6 +21,7 @@ def _agent_catalog_store_path(tmp_path, monkeypatch):
     including the one FastAPI's lifespan builds by default for tests that never
     override `get_agent_catalog`."""
     monkeypatch.setattr(settings, "agent_catalog_store_path", str(tmp_path / "agent_catalog.json"))
+    monkeypatch.setattr(settings, "analysis_cache_path", str(tmp_path / "analysis_cache.json"))
 
 
 def make_token(

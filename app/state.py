@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from src.agent_catalog import AgentCatalogStore
 from src.agents import AgentRunner
+from src.idempotency import ResponseCache
 from src.llm import LLMClient, OpenAIChatClient
 from src.memory import MemoryStore
 from src.orchestrator import Orchestrator
@@ -18,6 +19,7 @@ class AppState:
     runner: AgentRunner
     orchestrator: Orchestrator
     agent_catalog: AgentCatalogStore
+    analysis_cache: ResponseCache
 
 
 def build_app_state() -> AppState:
@@ -27,4 +29,5 @@ def build_app_state() -> AppState:
     runner = AgentRunner(registry, llm_client)
     orchestrator = Orchestrator(registry, memory, llm_client)
     agent_catalog = AgentCatalogStore()
-    return AppState(registry, memory, llm_client, runner, orchestrator, agent_catalog)
+    analysis_cache = ResponseCache()
+    return AppState(registry, memory, llm_client, runner, orchestrator, agent_catalog, analysis_cache)

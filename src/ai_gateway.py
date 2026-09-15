@@ -1,8 +1,9 @@
-"""Small, deliberately narrow client for the backend's internal AI gateway.
+"""Small, deliberately narrow client for the legacy chief-of-staff backend routes.
 
-The AI process only reads context and submits results/proposals through this
-client.  It never uses a user JWT and it has no methods for Tasks, Meetings,
-Calendar events, CRM mutations, or email delivery.
+Not used by the Main Backend integration contract: analyze-source and refine read
+their context inline and return proposals as JSON, and never call back. This
+client has no methods for proposals, Tasks, Meetings, Calendar events, CRM
+mutations, or email delivery, and it never uses a user JWT.
 """
 
 from __future__ import annotations
@@ -68,26 +69,6 @@ class BackendAIGateway:
         except httpx.RequestError as exc:
             raise AIGatewayError("Could not reach the backend AI gateway.") from exc
         return self._unwrap(response)
-
-    async def source_context(self, organization_id: str, source_type: str, source_id: str) -> dict[str, Any]:
-        data = await self._request(
-            "GET",
-            f"/internal/ai/sources/{source_type}/{source_id}/context",
-            organization_id=organization_id,
-        )
-        if not isinstance(data, dict):
-            raise AIGatewayError("Backend returned an invalid source context.")
-        return data
-
-    async def organization_context(self, organization_id: str) -> dict[str, Any]:
-        data = await self._request("GET", f"/internal/ai/organizations/{organization_id}/context", organization_id=organization_id)
-        if not isinstance(data, dict):
-            raise AIGatewayError("Backend returned an invalid organization context.")
-        return data
-
-    async def submit_proposal(self, organization_id: str, proposal: dict[str, Any]) -> dict[str, Any]:
-        data = await self._request("POST", "/api/v1/ai-actions/proposals", organization_id=organization_id, body=proposal)
-        return data if isinstance(data, dict) else {"result": data}
 
     async def message_context(self, organization_id: str, message_id: str, history_limit: int = 30) -> dict[str, Any]:
         """Read the bounded conversation supplied by the backend for one user message."""

@@ -239,7 +239,7 @@ class AISourceRef(BaseModel):
     id: str = Field(min_length=1, max_length=200)
 
 
-AgentCategory = Literal["SALES", "OPERATIONS", "SUPPORT", "MARKETING", "STRATEGY", "DESIGN", "CUSTOM"]
+AgentCategory = Literal["SALES", "OPERATIONS", "SUPPORT", "MARKETING", "STRATEGY", "CHIEF_OF_STAFF", "DESIGN", "CUSTOM"]
 ActionType = Literal["CREATE_TASK", "SCHEDULE_MEETING"]
 
 
@@ -257,7 +257,8 @@ class ActionAgentRef(BaseModel):
 class TranscriptContextIn(BaseModel):
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
-    text: str = Field(min_length=1)
+    # May be empty (a silent call): that is a genuine no-action result, not a 422.
+    text: str = ""
     segments: list[Any] = Field(default_factory=list)
     word_count: int | None = Field(default=None, alias="wordCount")
     language_code: str | None = Field(default=None, alias="languageCode")
@@ -267,7 +268,9 @@ class MeetingContextIn(BaseModel):
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     platform: str | None = None
-    participants: list[str] = Field(default_factory=list)
+    # Normally display names; `{name, email}` objects are also accepted so a known
+    # participant email can fill `invitees` without a clarification question.
+    participants: list[Any] = Field(default_factory=list)
     transcript_available: bool | None = Field(default=None, alias="transcriptAvailable")
 
 
@@ -312,7 +315,16 @@ class AnalysisContextIn(BaseModel):
     # a hard-coded Asia/Dhaka, UTC, or this service's own server timezone.
     effective_timezone: str | None = Field(default=None, alias="effectiveTimezone")
     meeting: MeetingContextIn | None = None
-    transcript: TranscriptContextIn
+    call: dict[str, Any] | None = None
+    # Meeting and call sources carry a transcript; USER_MESSAGE sources carry the
+    # message, its conversation, attachments and pending proposals instead.
+    transcript: TranscriptContextIn | None = None
+    conversation_id: str | None = Field(default=None, alias="conversationId")
+    latest_message_id: str | None = Field(default=None, alias="latestMessageId")
+    message: dict[str, Any] | None = None
+    conversation: dict[str, Any] | None = None
+    attachments: list[Any] = Field(default_factory=list)
+    pending_proposals: list[Any] = Field(default_factory=list, alias="pendingProposals")
 
 
 class SourceAnalysisJobRequest(BaseModel):
@@ -339,31 +351,28 @@ class SourceAnalysisJobRequest(BaseModel):
 class EvidenceItemOut(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    text: str
+    text: str = Field(min_length=1, max_length=5_000)
     speaker: str | None = None
     start_time_seconds: float | None = Field(default=None, alias="startTimeSeconds")
     end_time_seconds: float | None = Field(default=None, alias="endTimeSeconds")
 
 
-ClarificationInputType = Literal["text", "date", "time", "datetime", "choice", "number"]
-
-
 class ClarificationQuestionOut(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    id: str
-    field: str
-    question: str
-    input_type: ClarificationInputType = Field(default="text", alias="inputType")
+    id: str = Field(min_length=1, max_length=128)
+    field: str = Field(min_length=1, max_length=200)
+    question: str = Field(min_length=1, max_length=2_000)
+    # Free-form per contract §6.7 (e.g. "datetime", "email", "choice"), max 32 chars.
+    input_type: str | None = Field(default=None, alias="inputType", max_length=32)
     required: bool = True
 
     @field_validator("input_type", mode="before")
     @classmethod
     def _normalize_input_type(cls, value: Any) -> Any:
         # A stored proposal echoed back on /actions/refine can still carry the
-        # uppercase casing this service emitted before the contract moved to
-        # lowercase, so old proposals must keep validating.
-        return value.lower() if isinstance(value, str) else value
+        # uppercase casing this service emitted earlier.
+        return value.strip().lower() or None if isinstance(value, str) else value
 
 
 class ProposedActionOut(BaseModel):
@@ -373,13 +382,13 @@ class ProposedActionOut(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True)
 
-    action_id: str = Field(alias="actionId", max_length=200)
+    action_id: str = Field(alias="actionId", min_length=1, max_length=128)
     action_type: ActionType = Field(alias="actionType")
     proposed_by_agent: ActionAgentRef = Field(alias="proposedByAgent")
     payload: dict[str, Any]
     confidence: float = Field(ge=0, le=1)
     evidence: list[EvidenceItemOut] = Field(default_factory=list)
-    clarification_questions: list[ClarificationQuestionOut] | None = Field(default=None, alias="clarificationQuestions")
+    clarification_questions: list[ClarificationQuestionOut] | None = Field(default=None, alias="clarificationQuestions", max_length=10)
 
 
 class SentimentScoreOutV2(BaseModel):
@@ -423,7 +432,7 @@ class ClassifiedSegmentOut(BaseModel):
     # returned segment needs a stable, non-empty identifier.  Do not make this
     # optional: an otherwise useful analysis must never make the entire AI
     # response fail validation and be retried by the queue.
-    id: str = Field(min_length=1, max_length=200)
+    id: str = Field(min_length=1, max_length=128)
     category: ClassifiedSegmentCategory
     text: str = Field(min_length=1, max_length=5_000)
     speaker: str | None = None
@@ -435,7 +444,7 @@ class ClassifiedSegmentOut(BaseModel):
 class AnalysisSnapshotOut(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    summary: str = Field(default="", max_length=10_000)
+    summary: str | None = Field(default=None, max_length=10_000)
     overall_confidence: float | None = Field(default=None, alias="overallConfidence", ge=0, le=1)
     sentiment_analysis: SentimentAnalysisSnapshot = Field(alias="sentimentAnalysis")
     customer_intelligence: CustomerIntelligenceSnapshot = Field(alias="customerIntelligence")
@@ -458,30 +467,33 @@ class SourceAnalysisJobResponse(BaseModel):
 
 
 class RefineProposalIn(BaseModel):
-    """The Main Backend proposal being refined. `actionId` is optional: Main
-    Backend's own `proposalId` is formatted as `{requestId}:{actionId}`, so the
-    AI service extracts the exact `actionId` from it when `actionId` itself is
-    absent - it never reconstructs a guessed `-001` sequence, since that breaks
-    the moment a source produces more than one action of the same type."""
+    """The complete Main Backend proposal being refined. It carries no `actionId`:
+    the AI service recovers it by removing the exact `{requestId}:` prefix from
+    `proposalId` (an explicit `actionId`, if ever sent, is only a fallback)."""
 
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     id: str | None = None
-    action_id: str | None = Field(default=None, alias="actionId", max_length=200)
+    schema_version: str | None = Field(default=None, alias="schemaVersion")
+    action_id: str | None = Field(default=None, alias="actionId", max_length=128)
     proposal_id: str | None = Field(default=None, alias="proposalId", max_length=400)
-    request_id: str = Field(alias="requestId", min_length=1, max_length=200)
+    request_id: str | None = Field(default=None, alias="requestId", max_length=200)
     action_type: ActionType = Field(alias="actionType")
     proposed_by_agent: ActionAgentRef = Field(alias="proposedByAgent")
     source: AISourceRef | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
+    confidence: float | None = None
+    evidence: list[Any] = Field(default_factory=list)
     clarification_questions: list[ClarificationQuestionOut] = Field(default_factory=list, alias="clarificationQuestions")
     clarification_answers: dict[str, str] = Field(default_factory=dict, alias="clarificationAnswers")
+    revision: int | None = None
+    status: str | None = None
 
 
 class ClarificationAnswerIn(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
-    question_id: str = Field(alias="questionId", min_length=1, max_length=200)
+    question_id: str = Field(alias="questionId", min_length=1, max_length=128)
     answer: str = Field(min_length=1, max_length=2000)
 
 
@@ -514,21 +526,21 @@ class AgentEventPayloadIn(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     image_url: str | None = Field(default=None, alias="imageUrl")
     type: AgentCategory
-    status: AgentSyncStatus
-    version: int = Field(ge=1)
+    # Derived from eventType when omitted (AGENT_DISABLED -> DISABLED, AGENT_ACTIVATED -> ACTIVE).
+    status: AgentSyncStatus | None = None
+    version: int = Field(ge=0)
 
 
 class AgentEventRequest(BaseModel):
-    """One incremental Main Backend agent-catalog change. Physical delete is not
-    part of this contract - a frontend "delete" sends `AGENT_DISABLED` instead, and
-    reactivation sends `AGENT_ACTIVATED` for the same `agent.id`."""
+    """One incremental Main Backend agent-catalog change (contract §5.2). Agents are
+    a global catalog, so no organization id is required."""
 
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     schema_version: str = Field(default="1.0", alias="schemaVersion", min_length=1, max_length=20)
     event_id: str = Field(alias="eventId", min_length=1, max_length=200)
     event_type: AgentEventType = Field(alias="eventType")
-    organization_id: str = Field(alias="organizationId", min_length=1, max_length=200)
+    organization_id: str | None = Field(default=None, alias="organizationId", max_length=200)
     agent: AgentEventPayloadIn
     occurred_at: str | None = Field(default=None, alias="occurredAt")
 

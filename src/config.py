@@ -34,6 +34,13 @@ class Settings(BaseSettings):
     # disable it only while their catalog endpoint is unavailable.
     agent_catalog_auto_bootstrap: bool = True
 
+    # analyze-source idempotency (integration contract §10): the first successful
+    # response per idempotencyKey is replayed for queue retries.
+    analysis_cache_enabled: bool = True
+    analysis_cache_path: str = "data/analysis_cache.json"
+    analysis_cache_max_entries: int = 1000
+    analysis_cache_ttl_seconds: float = 7 * 24 * 3600
+
     @property
     def llm_configured(self) -> bool:
         return bool(self.openai_api_key)

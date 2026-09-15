@@ -118,6 +118,51 @@ async def test_fetch_and_reconcile_accepts_rows_with_no_organization_id(monkeypa
     assert agent.name == "Vizzy"
 
 
+def _agent(agent_id: str, *, agent_type: str = "OPERATIONS", status: str = "ACTIVE", version: int = 1) -> AgentCatalogEntry:
+    return AgentCatalogEntry(id=agent_id, organization_id=None, name=agent_id, type=agent_type, status=status, version=version)
+
+
+def test_complete_reconciliation_marks_missing_agents_stale_until_seen_again(tmp_path):
+    store = AgentCatalogStore(tmp_path / "catalog.json")
+    store.reconcile([_agent("a"), _agent("b")])
+
+    store.reconcile([_agent("b")])
+    assert store.get_active_agent(None, "OPERATIONS").id == "b"
+    assert {e.id: e.stale for e in store.all_for_organization(None)} == {"a": True, "b": False}
+
+    store.reconcile([_agent("a"), _agent("b")])  # same version, seen again
+    assert store.get_active_agent(None, "OPERATIONS").id == "a"
+
+
+def test_an_event_applied_during_reconciliation_is_not_marked_stale(tmp_path):
+    store = AgentCatalogStore(tmp_path / "catalog.json")
+    started_at = "2026-01-01T00:00:00.000Z"
+    store.apply_event("created-mid-sync", _agent("new-agent"))
+
+    store.reconcile([], started_at=started_at)
+
+    assert store.get_active_agent(None, "OPERATIONS").id == "new-agent"
+
+
+def test_reconciliation_state_persists_across_restarts(tmp_path):
+    path = tmp_path / "catalog.json"
+    AgentCatalogStore(path).reconcile([_agent("a")])
+
+    reloaded = AgentCatalogStore(path)
+
+    assert reloaded.last_reconciled_at is not None
+    assert reloaded.get_active_agent(None, "OPERATIONS").id == "a"
+
+
+def test_select_agent_is_deterministic_and_falls_back_by_type(tmp_path):
+    store = AgentCatalogStore(tmp_path / "catalog.json")
+    store.reconcile([_agent("z-ops"), _agent("a-ops"), _agent("sales", agent_type="SALES"), _agent("unknown", agent_type="ROBOT")])
+
+    assert store.select_agent("org-1", "SALES").id == "sales"
+    assert store.select_agent("org-1", "MARKETING").id == "a-ops"  # no MARKETING/CHIEF_OF_STAFF: OPERATIONS, lowest id
+    assert all(e.id != "unknown" for e in [store.select_agent("org-1", "ROBOT")])
+
+
 @pytest.mark.asyncio
 async def test_fetch_and_reconcile_raises_without_a_configured_secret(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "ai_actions_shared_secret", None)

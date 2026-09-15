@@ -34,15 +34,14 @@ async def _reconcile_agent_catalog_periodically(app: FastAPI) -> None:
 async def lifespan(app: FastAPI):
     app.state.noltra = build_app_state()
 
-    # Gated behind agent_catalog_auto_bootstrap: this must never block startup, but
-    # while it's enabled, `catalog.ready` stays False until the first bootstrap
-    # actually succeeds - existing agents may never have produced an incremental
-    # event, so analyze-source must refuse (503, retryable) rather than silently
-    # return an empty `actions: []` before they've been loaded even once.
+    # Gated behind agent_catalog_auto_bootstrap. A catalog persisted by an earlier
+    # complete reconciliation is usable immediately after a restart; one that has
+    # never been reconciled keeps `ready` False, so analyze-source retries the sync
+    # and answers a retryable 503 instead of an empty `actions: []`.
     reconcile_task: asyncio.Task | None = None
     if settings.agent_catalog_auto_bootstrap:
         catalog = app.state.noltra.agent_catalog
-        catalog.ready = False
+        catalog.ready = catalog.last_reconciled_at is not None
         try:
             count = await fetch_and_reconcile(catalog)
             catalog.ready = True

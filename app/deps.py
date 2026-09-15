@@ -4,6 +4,7 @@ from fastapi import Request
 
 from src.agent_catalog import AgentCatalogStore
 from src.agents import AgentRunner
+from src.idempotency import ResponseCache
 from src.llm import LLMClient
 from src.memory import MemoryStore
 from src.orchestrator import Orchestrator
@@ -18,6 +19,10 @@ def get_state(request: Request) -> AppState:
 
 def get_agent_catalog(request: Request) -> AgentCatalogStore:
     return get_state(request).agent_catalog
+
+
+def get_analysis_cache(request: Request) -> ResponseCache:
+    return get_state(request).analysis_cache
 
 
 def get_registry(request: Request) -> ToolRegistry:

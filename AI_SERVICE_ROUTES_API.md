@@ -33,10 +33,16 @@ This file contains only routes exposed by this repository under `app/routers`.
 
 ### `POST /api/v1/chat`
 
+**This route is read-only.** Agents may look things up but cannot create, update, or
+send anything - every mutating tool is withheld from the model *and* refused if called
+anyway. A Task or Meeting is only ever created by an OWNER/ADMIN approving a stored
+action proposal, so no chat message can bypass that approval. Asking chat to "create a
+task" therefore returns an explanation, not a task.
+
 ```json
 // request
 {
-  "message": "Create a task to prepare onboarding",
+  "message": "What onboarding work is still open?",
   "agent": "Laura",
   "allowed_agents": ["operations_agent"]
 }
@@ -44,18 +50,18 @@ This file contains only routes exposed by this repository under `app/routers`.
 // response
 {
   "request_id": "uuid",
-  "summary": "The onboarding task has been created.",
+  "summary": "Two onboarding tasks are still open.",
   "agent_results": [
     {
       "agent_name": "operations_agent",
-      "summary": "Created the onboarding task.",
+      "summary": "Two onboarding tasks are still open.",
       "tool_calls": [
         {
-          "tool_name": "tasks.create_task",
+          "tool_name": "tasks.list_open_tasks",
           "organization_id": "org-id",
           "agent_name": "operations_agent",
           "request_id": "uuid",
-          "input": { "title": "Prepare onboarding" },
+          "input": {},
           "success": true,
           "duration_ms": 1.2,
           "timestamp": "2026-09-09T10:00:00+00:00"
@@ -97,6 +103,9 @@ This file contains only routes exposed by this repository under `app/routers`.
 ```
 
 ### `POST /api/v1/agents/{agent_name}/run`
+
+Read-only, for the same reason as `POST /api/v1/chat` above: closing that route alone
+would achieve nothing while this one can still run the same tools.
 
 ```json
 // request
@@ -461,9 +470,7 @@ not 15:00 UTC) is always correct regardless of what the model outputs.
 }
 ```
 
-`proposal.actionId` is optional; when the Main Backend omits it, this service
-reconstructs the original deterministic id from `requestId` + `actionType`
-(sequence 1). Because this endpoint never re-fetches transcript/date context, an
+Because this endpoint never re-fetches transcript/date context, an
 answer that supplies only a time (e.g. `"3:00 PM"`, with no date) is returned as a
 new `clarificationQuestions` entry asking for the date, rather than guessing one -
 see `MAIN_BACKEND_CHANGES.md` for the implication this has for what Main Backend

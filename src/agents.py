@@ -343,9 +343,8 @@ class AgentRunner:
 
     async def run(self, agent_name: str, task: str, ctx: RequestContext, business_context: str = "") -> AgentResult:
         agent = AGENTS[agent_name]
-        tool_specs = self.registry.openai_tools_for_categories(
-            agent.tool_categories, agent.read_only_only or ctx.read_only_only
-        )
+        read_only = agent.read_only_only or ctx.read_only_only
+        tool_specs = self.registry.openai_tools_for_categories(agent.tool_categories, read_only)
         tool_ctx = ToolContext(ctx.organization_id, ctx.user_id, agent_name, ctx.request_id, ctx.access_token)
 
         pending: list[PendingConfirmation] = []
@@ -353,6 +352,15 @@ class AgentRunner:
 
         async def execute_tool(name: str, args: dict) -> tuple[str, object]:
             name = self.registry.resolve_name(name)
+            # Withholding the spec only makes a mutating tool invisible to the model;
+            # it does not stop one from being called anyway. Read-only means read-only,
+            # so refuse at the execution boundary too - this is what actually keeps a
+            # chat or service-triggered run from creating work without approval.
+            if read_only and not self.registry.get(name).read_only:
+                return f"Error: {name} is not available on a read-only request.", {
+                    "tool": name,
+                    "error": "read-only request",
+                }
             confirmed = name in ctx.confirmed_tool_calls
             result = self.registry.invoke(name, args, tool_ctx, confirmed)
             # Safe without locking: invoke() is synchronous (no `await` inside it), so no other

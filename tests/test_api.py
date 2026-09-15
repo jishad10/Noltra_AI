@@ -15,8 +15,8 @@ from .conftest import auth_headers
 from .fakes import ScriptedLLM, tool_call
 
 
-def make_client(script: list[LLMTurn]) -> TestClient:
-    registry = build_default_registry()
+def make_client(script: list[LLMTurn], registry=None) -> TestClient:
+    registry = registry if registry is not None else build_default_registry()
     memory = MemoryStore()
     llm = ScriptedLLM(script)
     runner = AgentRunner(registry, llm)
@@ -105,41 +105,48 @@ def test_chat_without_authorization_header_is_401():
     assert response.status_code == 401
 
 
-def test_chat_sends_email_without_confirmation_round_trip():
-    """No tool requires confirmation, so email.send_message executes in the same turn -
-    no pending_confirmations, no confirmed_tool_calls resend needed."""
+def test_chat_refuses_a_mutating_tool_even_when_the_model_calls_one():
+    """/api/v1/chat is read-only: a Task/Meeting/email may only come from an approved
+    proposal. Withholding the spec is not enough - a model that calls the tool anyway
+    must still be refused, or chat becomes a way around OWNER/ADMIN approval."""
+    registry = build_default_registry()
     client = make_client(
         [
             LLMTurn(content=None, tool_calls=[tool_call("delegate_to_agent", {"agent_name": "sales_agent", "task_description": "Email a@b.com to say hi"})]),
             LLMTurn(content=None, tool_calls=[tool_call("email.send_message", {"recipient": "a@b.com", "subject": "Hi", "body": "Hello"})]),
-            LLMTurn(content="Sent the email.", tool_calls=[]),
-            LLMTurn(content="Sent the email to a@b.com.", tool_calls=[]),
-        ]
+            LLMTurn(content="I cannot send that from here.", tool_calls=[]),
+            LLMTurn(content="Sending email needs approval.", tool_calls=[]),
+        ],
+        registry=registry,
     )
     response = client.post(
         "/api/v1/chat",
         json={"message": "Email a@b.com to say hi"},
         headers=auth_headers(),
     )
-    body = response.json()
-    assert body["pending_confirmations"] == []
-    assert body["agent_results"][0]["tool_calls"][0]["success"] is True
+
+    assert response.status_code == 200
+    assert response.json()["pending_confirmations"] == []
+    assert registry.logs == []
 
 
 def test_run_agent_directly():
+    registry = build_default_registry()
     client = make_client(
         [
-            LLMTurn(content=None, tool_calls=[tool_call("tasks.create_task", {"title": "Direct task"})]),
-            LLMTurn(content="Created the task.", tool_calls=[]),
-        ]
+            LLMTurn(content=None, tool_calls=[tool_call("tasks.list_open_tasks", {})]),
+            LLMTurn(content="There are no open tasks.", tool_calls=[]),
+        ],
+        registry=registry,
     )
     response = client.post(
         "/api/v1/agents/operations_agent/run",
-        json={"task": "Create a task called Direct task"},
+        json={"task": "What is still open?"},
         headers=auth_headers(),
     )
     assert response.status_code == 200
-    assert response.json()["summary"] == "Created the task."
+    assert response.json()["summary"] == "There are no open tasks."
+    assert [log.tool_name for log in registry.logs] == ["tasks.list_open_tasks"]
 
 
 def test_run_unknown_agent_is_404():

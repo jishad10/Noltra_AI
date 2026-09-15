@@ -22,10 +22,10 @@ router = APIRouter(prefix="/api/v1", tags=["chat"])
         "The single entry point for the AI agent layer. Leave `agent` empty (or set it to "
         "`orchestrator`/`Laura`) and the Chief of Staff routes work across all six agents; set it "
         "to a specialist id or persona name (for example `sales_agent` or `Stitch`) to constrain "
-        "the conversation to that agent. The orchestrator then delegates and returns a plain-language summary. "
-        "If a tool requires confirmation (e.g. sending an email), the response's "
-        "`pending_confirmations` list is populated instead of the action being taken - resend "
-        "the same request with those tool names included in `confirmed_tool_calls` to proceed.\n\n"
+        "the conversation to that agent. The orchestrator then delegates and returns a plain-language summary.\n\n"
+        "This route is read-only: agents may look things up but cannot create, update, or send "
+        "anything. A Task or Meeting is only ever created by an OWNER/ADMIN approving a stored "
+        "action proposal, so no chat message can bypass that approval.\n\n"
         "Requires `Authorization: Bearer <access_token>` - `organization_id` and `user_id` come "
         "from the token's `organizationId`/`sub` claims, not the request body."
     ),
@@ -51,6 +51,10 @@ async def chat(
         request_id=str(uuid.uuid4()),
         access_token=user.token,
         allowed_agents=allowed_agents,
+        # A Task or Meeting may only ever come from an OWNER/ADMIN approving a
+        # stored proposal. Without this, a chat message reaches a mutating tool
+        # directly on the caller's own token and bypasses that approval entirely.
+        read_only_only=True,
     )
     try:
         result = await orchestrator.handle_user_input(payload.message, ctx)

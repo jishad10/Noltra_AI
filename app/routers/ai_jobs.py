@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from src.agent_catalog import AgentCatalogEntry, AgentCatalogStore
+from src.agent_catalog import AgentCatalogEntry, AgentCatalogError, AgentCatalogStore, fetch_and_reconcile
 from src.ai_gateway import AIGatewayError, BackendAIGateway
 from src.briefing import generate_daily_briefing
 from src.call_analysis import RecordingAnalyzer, RecordingAnalysisResult
@@ -378,16 +378,28 @@ async def analyze_source_job(
 ) -> SourceAnalysisJobResponse:
     """Pure analysis: reads `context` inline and returns JSON only. This never calls
     back into the Main Backend - no job-event, proposal, or write callback is made."""
-    if settings.agent_catalog_auto_bootstrap and not catalog.ready:
-        # Existing agents may never have produced an incremental event - a cold
-        # start must not silently return an empty `actions: []` before the
-        # catalog has ever been loaded. Retryable: Main Backend should back off
-        # and retry rather than treat this as "no action detected".
-        raise HTTPException(status_code=503, detail="Agent catalog bootstrap has not completed yet. Retry shortly.")
-
     transcript = payload.context.transcript.text
     if not transcript.strip():
         raise HTTPException(status_code=422, detail="The supplied context has no transcript text.")
+
+    # Startup reconciliation is best-effort.  Do not make a source-analysis job
+    # wait for the periodic retry when its catalog is empty: fetch the Main
+    # Backend catalog now so this very request can use a real agent ObjectId.
+    # This also self-heals a lost/empty JSON catalog after a restart.
+    if catalog.get_any_active_agent(payload.organization_id) is None:
+        try:
+            await fetch_and_reconcile(catalog)
+            catalog.ready = True
+        except AgentCatalogError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not synchronize the agent catalog: {exc}",
+            ) from exc
+        if catalog.get_any_active_agent(payload.organization_id) is None:
+            raise HTTPException(
+                status_code=503,
+                detail="The synchronized agent catalog contains no ACTIVE agent for this organization.",
+            )
 
     organization = payload.context.organization
     meeting = payload.context.meeting

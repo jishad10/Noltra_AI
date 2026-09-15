@@ -291,9 +291,8 @@ def test_analyze_source_job_asks_for_clarification_when_meeting_time_is_ambiguou
     assert fields == {"startsAt", "timezone"}
 
 
-def test_analyze_source_job_drops_action_when_no_active_agent_is_synchronized(monkeypatch, tmp_path):
-    """Contract §0.3: with no ACTIVE agent in this organization's synchronized
-    catalog, the service must return no executable action rather than invent one."""
+def test_analyze_source_job_returns_503_when_no_active_agent_can_be_synchronized(monkeypatch, tmp_path):
+    """Never hide a missing catalog behind a misleading empty actions response."""
     registry = build_default_registry()
     memory = MemoryStore()
     llm = ScriptedLLM(
@@ -341,11 +340,8 @@ def test_analyze_source_job_drops_action_when_no_active_agent_is_synchronized(mo
         },
     )
 
-    assert response.status_code == 200
-    body = response.json()
-    assert body["actions"] == []
-    assert "patternDetection" in body["analysis"]
-    assert body["analysis"]["patternDetection"] == {}
+    assert response.status_code == 503
+    assert "Could not synchronize the agent catalog" in response.json()["detail"]
 
 
 def test_analyze_source_job_requires_service_credential():

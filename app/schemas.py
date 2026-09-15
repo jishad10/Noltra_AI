@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # ---------------------------------------------------------------------------
 # Shared / building-block schemas
@@ -345,14 +345,25 @@ class EvidenceItemOut(BaseModel):
     end_time_seconds: float | None = Field(default=None, alias="endTimeSeconds")
 
 
+ClarificationInputType = Literal["text", "date", "time", "datetime", "choice", "number"]
+
+
 class ClarificationQuestionOut(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     id: str
     field: str
     question: str
-    input_type: str = Field(default="TEXT", alias="inputType")
+    input_type: ClarificationInputType = Field(default="text", alias="inputType")
     required: bool = True
+
+    @field_validator("input_type", mode="before")
+    @classmethod
+    def _normalize_input_type(cls, value: Any) -> Any:
+        # A stored proposal echoed back on /actions/refine can still carry the
+        # uppercase casing this service emitted before the contract moved to
+        # lowercase, so old proposals must keep validating.
+        return value.lower() if isinstance(value, str) else value
 
 
 class ProposedActionOut(BaseModel):

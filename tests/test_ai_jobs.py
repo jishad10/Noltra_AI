@@ -289,6 +289,103 @@ def test_analyze_source_job_asks_for_clarification_when_meeting_time_is_ambiguou
     assert action["payload"].get("timezone") is None
     fields = {q["field"] for q in action["clarificationQuestions"]}
     assert fields == {"startsAt", "timezone"}
+    assert {q["inputType"] for q in action["clarificationQuestions"]} == {"datetime", "text"}
+
+
+def test_analyze_source_job_never_sends_a_display_name_as_an_invitee(monkeypatch, tmp_path):
+    """`invitees` carries email addresses only; a named attendee becomes a question."""
+    llm = ScriptedLLM([
+        LLMTurn(content=None, tool_calls=[tool_call("submit_call_analysis", {
+            "agents": ["operations_agent"],
+            "tasks": [{
+                "name": "Schedule project discussion",
+                "type": "meeting",
+                "agent_name": "operations_agent",
+                "tool_name": "calendar.create_event",
+                "required_body": {
+                    "title": "Project discussion with Hassan",
+                    "start_time": "2026-09-16T09:00:00Z",
+                    "end_time": "2026-09-16T10:00:00Z",
+                    "timezone": "Asia/Dhaka",
+                    "attendees": ["Hassan", "saurav sarkar", "hassan@example.com"],
+                },
+            }],
+            "summary": "A project discussion was requested.",
+            "sentiment_analysis": {"score": {"positive": 70, "neutral": 20, "negative": 10}},
+            "customer_intelligence": {"health_score": 80, "risk_level": "low"},
+            "pattern_detection": {"follow_up_requests": 80},
+        })])
+    ])
+    app.dependency_overrides[get_registry] = lambda: build_default_registry()
+    app.dependency_overrides[get_memory] = MemoryStore
+    app.dependency_overrides[get_llm_client] = lambda: llm
+    app.dependency_overrides[get_agent_catalog] = lambda: _seeded_catalog(tmp_path)
+    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
+
+    response = TestClient(app).post(
+        "/api/v1/ai/jobs/analyze-source",
+        headers={"x-ai-actions-secret": "gateway-secret"},
+        json={
+            "jobId": "job-1",
+            "organizationId": "org-1",
+            "source": {"type": "GOOGLE_MEET", "id": "meeting-1"},
+            "context": {"transcript": {"text": "Set up the project discussion with Hassan."}},
+        },
+    )
+
+    assert response.status_code == 200
+    (action,) = response.json()["actions"]
+    assert action["payload"]["invitees"] == ["hassan@example.com"]
+    (question,) = [q for q in action["clarificationQuestions"] if q["field"] == "invitees"]
+    assert "Hassan" in question["question"] and "saurav sarkar" in question["question"]
+
+
+def test_analyze_source_job_proposes_a_task_for_a_non_calendar_outcome(monkeypatch, tmp_path):
+    """"Send the quotation" is a requested outcome, so it must reach the backend as a
+    CREATE_TASK rather than being silently dropped for not being a task/calendar tool."""
+    llm = ScriptedLLM([
+        LLMTurn(content=None, tool_calls=[tool_call("submit_call_analysis", {
+            "agents": ["sales_agent"],
+            "tasks": [{
+                "name": "Send the quotation to Hassan",
+                "type": "follow_up_email",
+                "agent_name": "sales_agent",
+                "tool_name": "email.send_message",
+                "required_body": {
+                    "recipient": "hassan@example.com",
+                    "subject": "Your quotation",
+                    "body": "Attaching the quotation we discussed.",
+                },
+            }],
+            "summary": "The customer asked for the quotation.",
+            "sentiment_analysis": {"score": {"positive": 70, "neutral": 20, "negative": 10}},
+            "customer_intelligence": {"health_score": 80, "risk_level": "low"},
+            "pattern_detection": {"follow_up_requests": 80},
+        })])
+    ])
+    app.dependency_overrides[get_registry] = lambda: build_default_registry()
+    app.dependency_overrides[get_memory] = MemoryStore
+    app.dependency_overrides[get_llm_client] = lambda: llm
+    app.dependency_overrides[get_agent_catalog] = lambda: _seeded_catalog(tmp_path)
+    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
+
+    response = TestClient(app).post(
+        "/api/v1/ai/jobs/analyze-source",
+        headers={"x-ai-actions-secret": "gateway-secret"},
+        json={
+            "jobId": "job-1",
+            "organizationId": "org-1",
+            "source": {"type": "GOOGLE_MEET", "id": "meeting-1"},
+            "context": {"transcript": {"text": "Please send the quotation over."}},
+        },
+    )
+
+    assert response.status_code == 200
+    (action,) = response.json()["actions"]
+    assert action["actionType"] == "CREATE_TASK"
+    assert action["payload"]["title"] == "Send the quotation to Hassan"
+    assert action["payload"]["description"] == "Attaching the quotation we discussed."
+    assert action.get("clarificationQuestions") is None
 
 
 def test_analyze_source_job_returns_503_when_no_active_agent_can_be_synchronized(monkeypatch, tmp_path):

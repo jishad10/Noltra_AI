@@ -76,6 +76,21 @@ _TIME_RE = re.compile(r"\b(\d{1,2})(?:\s*:\s*(\d{2}))?\s*([ap])\.?m\.?\b", re.IG
 
 REFINE_TOOL_NAME = "resolve_action_clarification"
 
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s.]+(\.[^@\s.]+)+$")
+
+
+def _split_invitees(attendees: Any) -> tuple[list[str], list[str]]:
+    """Contract: `invitees` carries email addresses only. The extraction tool accepts
+    "names/emails", so a display name like "Hassan" has to be separated out and asked
+    about rather than sent to the backend as an invitee."""
+    emails: list[str] = []
+    names: list[str] = []
+    for entry in attendees if isinstance(attendees, list) else []:
+        if isinstance(entry, str) and entry.strip():
+            value = entry.strip()
+            (emails if _EMAIL_RE.match(value) else names).append(value)
+    return emails, names
+
 
 def _gateway() -> BackendAIGateway:
     return BackendAIGateway()
@@ -201,6 +216,7 @@ def _task_to_action(
             return None
         start_time = body.get("start_time")
         resolved_timezone = body.get("timezone") or timezone
+        invitees, unresolved_invitees = _split_invitees(body.get("attendees"))
         counters["meeting"] += 1
         action_id = _action_id(job.job_id, "meeting", counters["meeting"])
         payload = {
@@ -208,15 +224,14 @@ def _task_to_action(
             "title": body["title"],
             "agenda": body.get("description"),
             "timezone": resolved_timezone,
-            "invitees": body.get("attendees", []),
+            "invitees": invitees,
             "reminderMinutesBeforeStart": body.get("reminder_minutes_before_start"),
             "sendBot": True,
+            "durationMinutes": _duration_minutes(start_time or "", body.get("end_time", "")) or 30,
         }
         clarification_questions: list[ClarificationQuestionOut] = []
         if _is_strict_iso8601(start_time):
-            duration = _duration_minutes(start_time, body.get("end_time", "")) or 30
             payload["startsAt"] = start_time
-            payload["durationMinutes"] = duration
         else:
             # The transcript mentioned a meeting but no exact absolute time could be
             # computed for it (e.g. it depends on info the caller didn't state) -
@@ -226,7 +241,7 @@ def _task_to_action(
                     id="meeting-start-time",
                     field="startsAt",
                     question="What date and time should this meeting start? Please include a timezone.",
-                    inputType="DATETIME",
+                    inputType="datetime",
                     required=True,
                 )
             )
@@ -238,7 +253,17 @@ def _task_to_action(
                     id="meeting-timezone",
                     field="timezone",
                     question="What IANA timezone should this meeting be scheduled in (e.g. America/New_York)?",
-                    inputType="TEXT",
+                    inputType="text",
+                    required=True,
+                )
+            )
+        if unresolved_invitees:
+            clarification_questions.append(
+                ClarificationQuestionOut(
+                    id="meeting-invitee-emails",
+                    field="invitees",
+                    question=f"What are the email addresses for {', '.join(unresolved_invitees)}?",
+                    inputType="text",
                     required=True,
                 )
             )
@@ -252,9 +277,36 @@ def _task_to_action(
             clarificationQuestions=clarification_questions or None,
         )
 
-    # CRM, email, support and reminder operations are deliberately never translated:
-    # this MVP only emits approval-gated CREATE_TASK/SCHEDULE_MEETING actions.
-    return None
+    # Every other actionable tool (email, CRM, support, reminder) is still a requested
+    # outcome, so it becomes an approval-gated CREATE_TASK rather than being dropped -
+    # "send the quotation" has to reach the backend as an action, not vanish.
+    title = task.name.strip()
+    if not title:
+        return None
+    description = next(
+        (
+            body[key].strip()
+            for key in ("description", "body", "notes", "message", "content", "summary")
+            if isinstance(body.get(key), str) and body[key].strip()
+        ),
+        None,
+    )
+    due_date = body.get("due_date")
+    counters["task"] += 1
+    payload = {
+        "title": title,
+        "description": description,
+        "priority": "HIGH" if task.risk_level in {"high", "critical"} else "MEDIUM",
+        "dueDate": due_date if _is_strict_iso8601(due_date) else None,
+    }
+    return ProposedActionOut(
+        actionId=_action_id(job.job_id, "task", counters["task"]),
+        actionType="CREATE_TASK",
+        proposedByAgent=agent,
+        payload={key: value for key, value in payload.items() if value is not None},
+        confidence=0.75,
+        evidence=[],
+    )
 
 
 def _explicit_meeting_fallback(
@@ -504,7 +556,7 @@ def _build_refine_tool_spec() -> dict[str, Any]:
                                 "id": {"type": "string"},
                                 "field": {"type": "string"},
                                 "question": {"type": "string"},
-                                "inputType": {"type": "string", "enum": ["TEXT", "DATE", "TIME", "DATETIME", "CHOICE", "NUMBER"]},
+                                "inputType": {"type": "string", "enum": ["text", "date", "time", "datetime", "choice", "number"]},
                                 "required": {"type": "boolean"},
                             },
                             "required": ["id", "field", "question", "inputType", "required"],
@@ -579,12 +631,16 @@ async def _resolve_clarification(llm_client: LLMClient, proposal, clarification)
                 updates["timezone"] = resolution["timezone"]
 
     merged_payload = {**proposal.payload, **{k: v for k, v in updates.items() if v is not None}}
+    unresolved_invitees: list[str] = []
     if proposal.action_type == "SCHEDULE_MEETING":
         # These have safe defaults, so a missing value here should never block on a
         # clarification question - only fields with no sane default do that below.
         merged_payload.setdefault("durationMinutes", 30)
         merged_payload.setdefault("invitees", [])
         merged_payload.setdefault("sendBot", True)
+        # An answer naming a person rather than giving their address must not turn
+        # into an invitee: the backend only accepts email addresses here.
+        merged_payload["invitees"], unresolved_invitees = _split_invitees(merged_payload["invitees"])
 
     required = _REQUIRED_FIELDS.get(proposal.action_type, ())
     still_missing = [field for field in required if not merged_payload.get(field)]
@@ -601,9 +657,19 @@ async def _resolve_clarification(llm_client: LLMClient, proposal, clarification)
         # The model claimed resolution but a required field is still absent - ask
         # explicitly rather than silently finalizing an incomplete payload.
         follow_ups = [
-            ClarificationQuestionOut(id=f"missing-{field}", field=field, question=f"What is the {field} for this {proposal.action_type.lower().replace('_', ' ')}?", inputType="TEXT", required=True)
+            ClarificationQuestionOut(id=f"missing-{field}", field=field, question=f"What is the {field} for this {proposal.action_type.lower().replace('_', ' ')}?", inputType="text", required=True)
             for field in still_missing
         ]
+    if unresolved_invitees and not any(q.field == "invitees" for q in follow_ups):
+        follow_ups.append(
+            ClarificationQuestionOut(
+                id="meeting-invitee-emails",
+                field="invitees",
+                question=f"What are the email addresses for {', '.join(unresolved_invitees)}?",
+                inputType="text",
+                required=True,
+            )
+        )
 
     resolved = bool(args.get("resolved")) and not follow_ups and not still_missing
     return merged_payload, resolved, follow_ups

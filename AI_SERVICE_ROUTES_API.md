@@ -438,7 +438,7 @@ not 15:00 UTC) is always correct regardless of what the model outputs.
     "source": { "type": "ZOOM_MEETING", "id": "meeting-1" },
     "payload": { "platform": "ZOOM", "title": "Project follow-up meeting", "timezone": "Asia/Dhaka" },
     "clarificationQuestions": [
-      { "id": "meeting-start-time", "field": "startsAt", "question": "What time should the meeting start?", "inputType": "TIME", "required": true }
+      { "id": "meeting-start-time", "field": "startsAt", "question": "What time should the meeting start?", "inputType": "time", "required": true }
     ],
     "clarificationAnswers": {}
   },

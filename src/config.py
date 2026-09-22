@@ -41,6 +41,20 @@ class Settings(BaseSettings):
     analysis_cache_max_entries: int = 1000
     analysis_cache_ttl_seconds: float = 7 * 24 * 3600
 
+    # Executive briefing idempotency (Chief of Staff contract §7). "file" is correct
+    # for exactly one AI Backend instance; any multi-replica deployment must use
+    # "redis" with a Redis instance shared by every replica.
+    briefing_idempotency_backend: str = "file"
+    briefing_idempotency_redis_url: str | None = None
+    briefing_idempotency_path: str = "data/briefing_idempotency.json"
+    briefing_idempotency_ttl_seconds: float = 30 * 24 * 3600
+    # A generation that crashed releases nothing; its claim expires after this.
+    briefing_inflight_ttl_seconds: float = 600.0
+    # How long a duplicate request waits for an in-flight twin before a retryable 503.
+    briefing_inflight_wait_seconds: float = 20.0
+    # When false, briefings use only the deterministic, fact-grounded narrative.
+    briefing_narrative_llm_enabled: bool = True
+
     @property
     def llm_configured(self) -> bool:
         return bool(self.openai_api_key)

@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -40,13 +40,23 @@ from .action_payloads import (
     split_invitees,
 )
 from .agent_catalog import AGENT_TYPES, AgentCatalogStore
+from .assistant_reply import (
+    build_assistant_message,
+    compose_content,
+    facts_block,
+    no_content_reply,
+    unreadable_attachments,
+)
 from .llm import LLMClient
 from .timeutils import resolve_to_utc_iso8601
 
 ANALYSIS_TOOL_NAME = "submit_source_analysis"
 
 _SOURCE_PLATFORM = {"GOOGLE_MEET": "GOOGLE_MEET", "ZOOM_MEETING": "ZOOM"}
-_RISK_LEVELS = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
+# UNKNOWN = no grounded customer-risk evidence; healthScore is then only the neutral
+# compatibility value 50 and must not be read as "healthy" (Chief of Staff contract §2).
+_RISK_LEVELS = ("UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL")
+_NEUTRAL_HEALTH_SCORE = 50.0
 _SEGMENT_CATEGORIES = ("OBJECTION", "COMMITMENT", "ACTION_ITEM")
 _PATTERN_KEYS = {
     "value_proposition": "valueProposition",
@@ -154,8 +164,14 @@ def _message_source_text(context: dict[str, Any]) -> tuple[str, bool]:
     blocks.append("LATEST USER MESSAGE (analyze this):\n" + (latest or "(no text)"))
     if attachments:
         blocks.append("ATTACHMENTS ON THE LATEST MESSAGE:\n" + "\n".join(attachments))
+    if unreadable := unreadable_attachments(context):
+        blocks.append(
+            "ATTACHMENTS WITHOUT READABLE CONTENT (you have NOT read these; never describe their contents):\n"
+            + "\n".join(f"- {name}" for name in unreadable)
+        )
     if proposals:
         blocks.append("EXISTING PROPOSALS IN THIS CONVERSATION (never propose these again):\n" + json.dumps(proposals, ensure_ascii=False, default=str))
+    blocks.append(facts_block(context))
     return "\n\n".join(blocks), bool(latest or attachments)
 
 
@@ -200,9 +216,9 @@ def _local_moment_schema(what: str) -> dict[str, Any]:
     }
 
 
-def build_analysis_tool_spec() -> dict[str, Any]:
+def build_analysis_tool_spec(source_type: str | None = None) -> dict[str, Any]:
     score = {"type": "number", "minimum": 0, "maximum": 100}
-    return {
+    spec = {
         "type": "function",
         "function": {
             "name": ANALYSIS_TOOL_NAME,
@@ -277,6 +293,25 @@ def build_analysis_tool_spec() -> dict[str, Any]:
             },
         },
     }
+    if source_type == "USER_MESSAGE":
+        parameters = spec["function"]["parameters"]
+        parameters["properties"]["assistant_reply"] = {
+            "type": "string",
+            "description": (
+                "Your conversational reply to the user (plain text or Markdown). Do NOT list or describe the proposed "
+                "actions or their open questions - the service appends that from `actions`. Never claim anything was "
+                "created, scheduled, sent, approved, or saved."
+            ),
+        }
+        parameters["properties"]["email_suggestion"] = {
+            "type": "object",
+            "description": "Only when the user asks for email wording: unsaved suggested text. It is never sent or saved.",
+            "properties": {"to_name": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}},
+            "required": ["body"],
+            "additionalProperties": False,
+        }
+        parameters["required"] = [*parameters["required"], "assistant_reply"]
+    return spec
 
 
 def build_analysis_system_prompt(source_type: str) -> str:
@@ -287,6 +322,20 @@ CHAT MESSAGE RULES
   processingStatus shows they were never processed may also be included.
 - Never propose an action that duplicates an EXISTING PROPOSAL.
 - If the latest message only answers an existing proposal's open question, propose nothing.
+
+ASSISTANT REPLY (assistant_reply)
+- Always write a helpful, concise reply to the latest message, even when nothing is actionable.
+- Do not describe the proposed actions or repeat their open questions; the service appends an
+  exact list of proposals and questions after your reply.
+- You only propose. Never say a task, meeting, calendar event, approval, email, or draft was
+  created, scheduled, sent, approved, or saved.
+- Answer questions about the organization (tasks, meetings, calendar, customers, CRM, sales,
+  finance, vendors, agent activity) ONLY from the AUTHORIZED ORGANIZATION FACTS block. When the
+  needed data is absent, UNAVAILABLE, or only PARTIAL, say exactly which data you do not have;
+  never estimate or invent it. AVAILABLE with no items is a real zero.
+- Never describe the contents of an attachment listed as without readable content.
+- Email is not an action. If the user wants email wording, put it in email_suggestion; it is
+  shown as unsaved text only.
 """ if source_type == "USER_MESSAGE" else ""
     return f"""You are the analysis engine of a small business's AI Chief of Staff. You are reading
 {kind}. You never execute anything: every action you return is only a proposal
@@ -315,7 +364,10 @@ INVITEES
 
 ANALYSIS
 - sentiment: positive/neutral/negative percentages summing to 100.
-- customer_health_score 0-100 (higher is healthier) and customer_risk_level.
+- customer_risk_level: UNKNOWN when the source has no real evidence about a customer
+  relationship (typical for internal chat); then customer_health_score must be 50, a neutral
+  placeholder that is not a finding. Otherwise customer_health_score 0-100 (higher is healthier).
+  This describes this single source only, never a customer-wide trend.
 - pattern_detection: 0-100 per signal; omit a signal you cannot judge.
 - classified_segments: verbatim excerpts tagged OBJECTION, COMMITMENT, or ACTION_ITEM.
 - summary: a few plain sentences, including any narrative-only follow-ups.
@@ -329,10 +381,12 @@ def _reference_line(facts: _JobFacts) -> str:
         return "Reference time: unknown - omit any relative date you cannot resolve."
     if facts.effective_timezone:
         local = facts.reference.astimezone(ZoneInfo(facts.effective_timezone))
+        tomorrow = local.date() + timedelta(days=1)
         return (
             f"Reference time: {facts.reference.isoformat()}. In the effective timezone "
             f"{facts.effective_timezone} that is {local:%A}, {human_date(local.date().isoformat())} "
-            f"(local date {local.date().isoformat()}, local time {local:%H:%M})."
+            f"(local date {local.date().isoformat()}, local time {local:%H:%M}). "
+            f"'Today' is local date {local.date().isoformat()}; 'tomorrow' is local date {tomorrow.isoformat()}."
         )
     return f"Reference time: {facts.reference.isoformat()}. No effective timezone is known - never guess one."
 
@@ -400,6 +454,34 @@ def _slug(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")[:60]
 
 
+_RELATIVE_DAY_RES = (
+    (re.compile(r"\bday\s+after\s+tomorrow\b", re.IGNORECASE), 2),
+    (re.compile(r"\btomorrow\b", re.IGNORECASE), 1),
+    (re.compile(r"\b(?:today|tonight)\b", re.IGNORECASE), 0),
+)
+_EXPLICIT_DATE_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}\b|\b(?:" + "|".join(_MONTH_NUMBER) + r")\b|\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\b",
+    re.IGNORECASE,
+)
+
+
+def _relative_local_date(raw: dict[str, Any], facts: _JobFacts, local_date: str | None) -> str | None:
+    """"Today"/"tomorrow" is resolved from the reference instant in the effective
+    timezone, not by the model: near midnight the UTC date and the local date differ,
+    which is how "due tomorrow" previously landed on the wrong day. Applied only when
+    the model gave a date and its evidence uses a relative word and no explicit date."""
+    if local_date is None or facts.reference is None or not facts.effective_timezone:
+        return local_date
+    quoted = " ".join(q for q in raw.get("evidence") or [] if isinstance(q, str))
+    if not quoted or _EXPLICIT_DATE_RE.search(quoted):
+        return local_date
+    for pattern, offset in _RELATIVE_DAY_RES:
+        if pattern.search(quoted):
+            local_today = facts.reference.astimezone(ZoneInfo(facts.effective_timezone)).date()
+            return (local_today + timedelta(days=offset)).isoformat()
+    return local_date
+
+
 def _moment(raw: Any) -> tuple[str | None, str | None, str | None]:
     raw = raw if isinstance(raw, dict) else {}
     tz = raw.get("timezone").strip() if isinstance(raw.get("timezone"), str) else None
@@ -420,6 +502,7 @@ def _task_action(raw: dict[str, Any], facts: _JobFacts) -> tuple[dict[str, Any],
         }
     )
     local_date, local_time, stated_tz = _moment(raw.get("due"))
+    local_date = local_date if stated_tz else _relative_local_date(raw, facts, local_date)
     if local_date:
         timezone = stated_tz or facts.effective_timezone
         if timezone:
@@ -435,6 +518,7 @@ def _meeting_action(raw: dict[str, Any], facts: _JobFacts) -> tuple[dict[str, An
     questions: list[dict[str, Any]] = []
     platform = normalize_platform(raw.get("platform")) or facts.default_platform
     local_date, local_time, stated_tz = _moment(raw.get("start"))
+    local_date = local_date if stated_tz else _relative_local_date(raw, facts, local_date)
     timezone = stated_tz or facts.effective_timezone
     payload: dict[str, Any] = {
         "platform": platform,
@@ -639,13 +723,16 @@ def build_analysis(args: dict[str, Any], actions: list[dict[str, Any]]) -> dict[
         overall = round(sum(a["confidence"] for a in actions) / len(actions), 4)
     summary = args.get("summary").strip()[:10_000] if isinstance(args.get("summary"), str) else ""
     health = _score(args.get("customer_health_score"))
+    risk = risk if risk in _RISK_LEVELS else "UNKNOWN"
+    if risk == "UNKNOWN" or health is None:
+        health = _NEUTRAL_HEALTH_SCORE
     return {
         "summary": summary or None,
         "overallConfidence": overall,
         "sentimentAnalysis": {"score": normalize_sentiment(args.get("sentiment"))},
         "customerIntelligence": {
-            "healthScore": health if health is not None else 50.0,
-            "riskLevel": risk if risk in _RISK_LEVELS else "MEDIUM",
+            "healthScore": health,
+            "riskLevel": risk,
         },
         "patternDetection": {camel: value for key, camel in _PATTERN_KEYS.items() if (value := _score(pattern.get(key))) is not None},
         "classifiedSegments": segments,
@@ -657,25 +744,41 @@ def empty_analysis() -> dict[str, Any]:
     return {
         "summary": "The source contained no analyzable content.",
         "sentimentAnalysis": {"score": {"positive": 0.0, "neutral": 100.0, "negative": 0.0}},
-        "customerIntelligence": {"healthScore": 50.0, "riskLevel": "LOW"},
+        "customerIntelligence": {"healthScore": _NEUTRAL_HEALTH_SCORE, "riskLevel": "UNKNOWN"},
         "patternDetection": {},
         "classifiedSegments": [],
     }
 
 
+def _reply_agent(catalog: AgentCatalogStore, organization_id: str):
+    """The replying agent is a synchronized, routable (ACTIVE, non-stale) catalog agent:
+    CHIEF_OF_STAFF first, then the catalog's deterministic fallbacks."""
+    agent = catalog.select_agent(organization_id, "CHIEF_OF_STAFF")
+    if agent is None:
+        raise RuntimeError("No ACTIVE catalog agent is available to reply to the user message.")
+    return agent
+
+
 async def analyze_source(job: dict[str, Any], llm_client: LLMClient, catalog: AgentCatalogStore) -> dict[str, Any]:
     """`job` is the analyze-source request body (camelCase). Returns the raw
-    response body: `{requestId, source, actions, analysis}`."""
+    response body: `{requestId, source, actions, analysis}`, plus `assistantMessage`
+    for USER_MESSAGE sources only."""
     source = {"type": job["source"]["type"], "id": job["source"]["id"]}
+    is_message = source["type"] == "USER_MESSAGE"
+    context = job.get("context") or {}
     facts = _job_facts(job)
-    text, has_content = build_source_text(source["type"], job.get("context") or {})
+    text, has_content = build_source_text(source["type"], context)
     if not has_content:
-        return {"requestId": job["jobId"], "source": source, "actions": [], "analysis": empty_analysis()}
+        result = {"requestId": job["jobId"], "source": source, "actions": [], "analysis": empty_analysis()}
+        if is_message:
+            agent = _reply_agent(catalog, facts.organization_id)
+            result["assistantMessage"] = build_assistant_message(job["jobId"], no_content_reply(context), agent)
+        return result
 
     turn = await llm_client.complete(
         system=build_analysis_system_prompt(source["type"]),
         messages=[{"role": "user", "content": _user_message(job, facts, text)}],
-        tools=[build_analysis_tool_spec()],
+        tools=[build_analysis_tool_spec(source["type"])],
         force_tool=ANALYSIS_TOOL_NAME,
     )
     if not turn.tool_calls:
@@ -687,4 +790,8 @@ async def analyze_source(job: dict[str, Any], llm_client: LLMClient, catalog: Ag
         fallback = explicit_meeting_fallback(text, facts, catalog, 1)
         if fallback is not None:
             actions.append(fallback)
-    return {"requestId": job["jobId"], "source": source, "actions": actions, "analysis": build_analysis(args, actions)}
+    result = {"requestId": job["jobId"], "source": source, "actions": actions, "analysis": build_analysis(args, actions)}
+    if is_message:
+        content = compose_content(args, actions, unreadable_attachments(context))
+        result["assistantMessage"] = build_assistant_message(job["jobId"], content, _reply_agent(catalog, facts.organization_id))
+    return result

@@ -96,6 +96,17 @@ def require_service_secret(secret: str | None = Depends(ai_service_secret_scheme
     return AuthenticatedService()
 
 
+def require_service_secret_401(secret: str | None = Depends(ai_service_secret_scheme)) -> AuthenticatedService:
+    """`/ai/briefings/generate` (Chief of Staff contract §11): a missing *or* invalid
+    shared secret is 401. The older contract routes keep their existing 403."""
+    try:
+        return require_service_secret(secret)
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            raise HTTPException(status_code=401, detail=exc.detail) from exc
+        raise
+
+
 def require_ai_service(
     x_ai_actions_secret: str | None = Header(default=None),
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),

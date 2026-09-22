@@ -4,6 +4,7 @@ from fastapi import Request
 
 from src.agent_catalog import AgentCatalogStore
 from src.agents import AgentRunner
+from src.briefing_idempotency import BriefingStore
 from src.idempotency import ResponseCache
 from src.llm import LLMClient
 from src.memory import MemoryStore
@@ -23,6 +24,10 @@ def get_agent_catalog(request: Request) -> AgentCatalogStore:
 
 def get_analysis_cache(request: Request) -> ResponseCache:
     return get_state(request).analysis_cache
+
+
+def get_briefing_store(request: Request) -> BriefingStore:
+    return get_state(request).briefing_store
 
 
 def get_registry(request: Request) -> ToolRegistry:

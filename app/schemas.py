@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # ---------------------------------------------------------------------------
 # Shared / building-block schemas
@@ -325,6 +325,9 @@ class AnalysisContextIn(BaseModel):
     conversation: dict[str, Any] | None = None
     attachments: list[Any] = Field(default_factory=list)
     pending_proposals: list[Any] = Field(default_factory=list, alias="pendingProposals")
+    # Optional, permission-checked organization facts (Chief of Staff contract §1),
+    # `{category: {availability, items[]}}`. Absent today; tolerated when present.
+    facts: dict[str, Any] | None = None
 
 
 class SourceAnalysisJobRequest(BaseModel):
@@ -452,13 +455,40 @@ class AnalysisSnapshotOut(BaseModel):
     classified_segments: list[ClassifiedSegmentOut] = Field(default_factory=list, alias="classifiedSegments", max_length=500)
 
 
+class AssistantMessageOut(BaseModel):
+    """Chief of Staff contract §2: the chat reply for a USER_MESSAGE source. Task and
+    Meeting cards still come only from `actions`; this is narrative text."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    response_id: str = Field(alias="responseId", min_length=1, max_length=200)
+    content: str = Field(min_length=1, max_length=20_000)
+    agent: ActionAgentRef
+    run_id: str | None = Field(default=None, alias="runId", min_length=1, max_length=200)
+
+    @field_validator("content")
+    @classmethod
+    def _non_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("content must not be blank")
+        return value
+
+
 class SourceAnalysisJobResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     request_id: str = Field(alias="requestId", max_length=200)
     source: AISourceRef
+    # Only for source.type USER_MESSAGE; omitted (never null) for every other source.
+    assistant_message: AssistantMessageOut | None = Field(default=None, alias="assistantMessage")
     actions: list[ProposedActionOut]
     analysis: AnalysisSnapshotOut
+
+    @model_validator(mode="after")
+    def _assistant_message_only_for_user_messages(self) -> "SourceAnalysisJobResponse":
+        if self.assistant_message is not None and self.source.type != "USER_MESSAGE":
+            raise ValueError("assistantMessage is only allowed for USER_MESSAGE sources")
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -644,3 +674,240 @@ class ExecutiveBriefingJobRequest(BaseModel):
 class ExecutiveBriefingJobOut(BaseModel):
     briefing_id: str
     backend_result: dict[str, Any] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# /ai/briefings/generate - Executive Briefings (Chief of Staff contract §4-§8)
+# ---------------------------------------------------------------------------
+
+BriefingType = Literal["TODAY", "TEAM_CHALLENGES", "WEEKLY_REVIEW"]
+FactAvailability = Literal["AVAILABLE", "PARTIAL", "UNAVAILABLE"]
+BriefingTrajectory = Literal["POSITIVE", "NEUTRAL", "NEGATIVE", "UNKNOWN"]
+BriefingSectionKind = Literal["TEXT", "LIST", "AGENT_CARDS", "DECISION_CARDS", "METRIC_GRID", "PROGRESS", "DONUT"]
+BriefingDirection = Literal["UP", "DOWN", "FLAT", "UNKNOWN"]
+BriefingSeverity = Literal["INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
+BriefingUnit = Literal["COUNT", "PERCENT", "CURRENCY_USD", "MINUTES", "HOURS", "SCORE", "TEXT"]
+ProposalAction = Literal["APPROVE", "REJECT", "RETRY"]
+
+
+def _require_offset_instant(value: str) -> str:
+    from src.action_payloads import parse_instant
+
+    if parse_instant(value) is None:
+        raise ValueError("must be an ISO-8601 instant with 'Z' or an explicit UTC offset")
+    return value
+
+
+class BriefingPeriodIn(BaseModel):
+    """`[start, end)` computed by Main Backend in `timezone`. Echoed back verbatim."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start: str = Field(min_length=1, max_length=64)
+    end: str = Field(min_length=1, max_length=64)
+    timezone: str = Field(min_length=1, max_length=100)
+
+    @field_validator("start", "end")
+    @classmethod
+    def _instant(cls, value: str) -> str:
+        return _require_offset_instant(value)
+
+    @field_validator("timezone")
+    @classmethod
+    def _valid_timezone(cls, value: str) -> str:
+        from src.action_payloads import is_valid_timezone
+
+        if not is_valid_timezone(value):
+            raise ValueError("must be a valid IANA timezone name")
+        return value
+
+    @model_validator(mode="after")
+    def _ordered(self) -> "BriefingPeriodIn":
+        from src.action_payloads import parse_instant
+
+        if parse_instant(self.start) >= parse_instant(self.end):
+            raise ValueError("period.start must be before period.end")
+        return self
+
+
+class BriefingRequesterIn(BaseModel):
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    user_id: str = Field(alias="userId", min_length=1, max_length=200)
+    name: str | None = Field(default=None, max_length=200)
+    language: str | None = Field(default=None, max_length=20)
+    # Identifies the authorized fact scope; part of the idempotency hash (contract §7).
+    scope_hash: str = Field(alias="scopeHash", min_length=1, max_length=200)
+
+
+class BriefingOrganizationIn(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    name: str | None = Field(default=None, max_length=200)
+    industry: str | None = Field(default=None, max_length=200)
+
+
+class BriefingAgentIn(BaseModel):
+    """Catalog snapshot only. `ACTIVE` means assignable, never uptime or health."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str = Field(min_length=1, max_length=200)
+    name: str = Field(min_length=1, max_length=200)
+    type: str | None = Field(default=None, max_length=64)
+    status: str | None = Field(default=None, max_length=32)
+
+
+class BriefingFactItemIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str = Field(min_length=1, max_length=200)
+    source_type: str = Field(alias="sourceType", min_length=1, max_length=64)
+    source_id: str = Field(alias="sourceId", min_length=1, max_length=200)
+    captured_at: str = Field(alias="capturedAt", min_length=1, max_length=64)
+    data: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("captured_at")
+    @classmethod
+    def _captured_instant(cls, value: str) -> str:
+        return _require_offset_instant(value)
+
+
+class BriefingFactCategoryIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    availability: FactAvailability
+    items: list[BriefingFactItemIn] = Field(default_factory=list, max_length=2_000)
+
+    @model_validator(mode="after")
+    def _unavailable_has_no_items(self) -> "BriefingFactCategoryIn":
+        if self.availability == "UNAVAILABLE" and self.items:
+            raise ValueError("an UNAVAILABLE fact category must not contain items")
+        return self
+
+
+class BriefingFactsIn(BaseModel):
+    """Every category is optional; an omitted category is treated as UNAVAILABLE."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    tasks: BriefingFactCategoryIn | None = None
+    meetings: BriefingFactCategoryIn | None = None
+    action_proposals: BriefingFactCategoryIn | None = Field(default=None, alias="actionProposals")
+    source_analyses: BriefingFactCategoryIn | None = Field(default=None, alias="sourceAnalyses")
+    agent_activity: BriefingFactCategoryIn | None = Field(default=None, alias="agentActivity")
+    sales: BriefingFactCategoryIn | None = None
+    customers: BriefingFactCategoryIn | None = None
+    support: BriefingFactCategoryIn | None = None
+    finance: BriefingFactCategoryIn | None = None
+    vendors: BriefingFactCategoryIn | None = None
+    marketing: BriefingFactCategoryIn | None = None
+    product_design: BriefingFactCategoryIn | None = Field(default=None, alias="productDesign")
+    roi: BriefingFactCategoryIn | None = None
+    ai_quality: BriefingFactCategoryIn | None = Field(default=None, alias="aiQuality")
+    strategic_notes: BriefingFactCategoryIn | None = Field(default=None, alias="strategicNotes")
+
+
+class BriefingGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    schema_version: Literal["1.0"] = Field(alias="schemaVersion")
+    job_id: str = Field(alias="jobId", min_length=1, max_length=200)
+    idempotency_key: str | None = Field(default=None, alias="idempotencyKey", min_length=1, max_length=300)
+    organization_id: str = Field(alias="organizationId", min_length=1, max_length=200)
+    briefing_type: BriefingType = Field(alias="briefingType")
+    period: BriefingPeriodIn
+    requester: BriefingRequesterIn
+    organization: BriefingOrganizationIn | None = None
+    agents: list[BriefingAgentIn] = Field(default_factory=list, max_length=500)
+    facts: BriefingFactsIn = Field(default_factory=BriefingFactsIn)
+    generated_at: str | None = Field(default=None, alias="generatedAt", max_length=64)
+
+    @model_validator(mode="after")
+    def _unique_fact_ids(self) -> "BriefingGenerateRequest":
+        seen: set[str] = set()
+        for category in type(self.facts).model_fields:
+            entry = getattr(self.facts, category)
+            for item in entry.items if entry else []:
+                if item.id in seen:
+                    raise ValueError(f"duplicate fact id {item.id!r}; fact ids must be unique across categories")
+                seen.add(item.id)
+        return self
+
+
+class BriefingSourceRefOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    ref: str = Field(min_length=1, max_length=200)
+    source_type: str = Field(alias="sourceType", min_length=1, max_length=64)
+    source_id: str = Field(alias="sourceId", min_length=1, max_length=200)
+    captured_at: str = Field(alias="capturedAt", min_length=1, max_length=64)
+
+
+class BriefingMetricOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    key: str = Field(min_length=1, max_length=100)
+    label: str = Field(min_length=1, max_length=200)
+    value: int | float
+    unit: BriefingUnit
+    direction: BriefingDirection
+    severity: BriefingSeverity
+    source_refs: list[str] = Field(alias="sourceRefs", min_length=1)
+
+
+class BriefingItemOut(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str = Field(min_length=1, max_length=128)
+    label: str = Field(min_length=1, max_length=300)
+    detail: str | None = Field(default=None, max_length=2_000)
+    status: str | None = Field(default=None, max_length=64)
+    severity: BriefingSeverity | None = None
+    value: int | float | None = None
+    unit: BriefingUnit | None = None
+    source_refs: list[str] = Field(alias="sourceRefs", min_length=1)
+    recommendation_only: bool = Field(alias="recommendationOnly")
+    proposal_id: str | None = Field(default=None, alias="proposalId", max_length=200)
+    proposal_action: ProposalAction | None = Field(default=None, alias="proposalAction")
+
+    @model_validator(mode="after")
+    def _executable_needs_real_proposal(self) -> "BriefingItemOut":
+        if not self.recommendation_only and not (self.proposal_id and self.proposal_action):
+            raise ValueError("an executable item (recommendationOnly=false) needs proposalId and proposalAction")
+        if self.recommendation_only and self.proposal_action is not None:
+            raise ValueError("a recommendation-only item cannot carry a proposalAction")
+        if (self.value is None) != (self.unit is None):
+            raise ValueError("value and unit must be supplied together")
+        return self
+
+
+class BriefingSectionOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=200)
+    kind: BriefingSectionKind
+    availability: FactAvailability
+    summary: str = Field(min_length=1, max_length=4_000)
+    items: list[BriefingItemOut] = Field(default_factory=list, max_length=50)
+
+    @model_validator(mode="after")
+    def _unavailable_is_empty(self) -> "BriefingSectionOut":
+        if self.availability == "UNAVAILABLE" and self.items:
+            raise ValueError("an UNAVAILABLE section must not contain items")
+        return self
+
+
+class BriefingGenerateResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    job_id: str = Field(alias="jobId")
+    briefing_type: BriefingType = Field(alias="briefingType")
+    period: BriefingPeriodIn
+    summary: str = Field(min_length=1, max_length=4_000)
+    trajectory: BriefingTrajectory
+    headline_metrics: list[BriefingMetricOut] = Field(alias="headlineMetrics", max_length=20)
+    sections: list[BriefingSectionOut]
+    source_refs: list[BriefingSourceRefOut] = Field(alias="sourceRefs")
+    confidence: float = Field(ge=0, le=1)

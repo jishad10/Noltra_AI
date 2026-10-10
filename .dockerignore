@@ -1,0 +1,23 @@
+# Secrets - never bake into the image
+.env
+*.pem
+
+# Local state / tooling
+.git
+.venv
+data/
+__pycache__/
+*.py[oc]
+.pytest_cache/
+build/
+dist/
+*.egg-info
+
+# Not needed at runtime
+tests/
+*.md
+!README.md
+api_key_test.py
+Dockerfile
+docker-compose.yml
+.dockerignore

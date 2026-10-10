@@ -1,0 +1,20 @@
+services:
+  ai:
+    image: tauhidhasansaa/noltra-ai:latest
+    container_name: noltra-ai
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Keep durable state inside the mounted volume regardless of .env values.
+      AGENT_CATALOG_STORE_PATH: /app/data/agent_catalog.json
+      ANALYSIS_CACHE_PATH: /app/data/analysis_cache.json
+    ports:
+      # Localhost only - Nginx proxies public traffic (see NGINX_SETUP.md).
+      - "127.0.0.1:${HOST_PORT:-8001}:8001"
+    volumes:
+      - noltra-data:/app/data
+
+volumes:
+  noltra-data:

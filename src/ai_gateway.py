@@ -86,17 +86,6 @@ class BackendAIGateway:
         data = await self._request("POST", "/api/v1/ai-messages/responses", organization_id=organization_id, body=response)
         return data if isinstance(data, dict) else {"result": data}
 
-    async def submit_briefing(self, organization_id: str, briefing: dict[str, Any]) -> dict[str, Any]:
-        data = await self._request("POST", "/api/v1/executive-briefings", organization_id=organization_id, body=briefing)
-        return data if isinstance(data, dict) else {"result": data}
-
-    async def submit_metrics(self, organization_id: str, metrics: list[dict[str, Any]]) -> dict[str, Any]:
-        data = await self._request(
-            "POST", "/api/v1/business-metrics/batch", organization_id=organization_id,
-            body={"organizationId": organization_id, "metrics": metrics},
-        )
-        return data if isinstance(data, dict) else {"result": data}
-
     async def report_agent_run(self, organization_id: str, event: dict[str, Any]) -> dict[str, Any]:
         data = await self._request("POST", "/api/v1/agent-runs/events", organization_id=organization_id, body=event)
         return data if isinstance(data, dict) else {"result": data}

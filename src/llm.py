@@ -21,6 +21,10 @@ class LLMTurn:
     tool_calls: list[LLMToolCall] = field(default_factory=list)
 
 
+class LLMRateLimitError(RuntimeError):
+    """The provider rate-limited the request; callers may surface a retryable 429."""
+
+
 class LLMClient(Protocol):
     async def complete(
         self,
@@ -38,6 +42,10 @@ class OpenAIChatClient:
     def __init__(self, model: str | None = None) -> None:
         self._model = model or settings.openai_model
         self._client = None
+
+    @property
+    def configured(self) -> bool:
+        return settings.llm_configured
 
     def _get_client(self):
         if self._client is None:
@@ -69,7 +77,7 @@ class OpenAIChatClient:
                 {"type": "function", "function": {"name": force_tool}} if force_tool else "auto"
             )
 
-        from openai import APIError, BadRequestError
+        from openai import APIError, BadRequestError, RateLimitError
 
         try:
             response = await client.chat.completions.create(**kwargs)
@@ -85,6 +93,8 @@ class OpenAIChatClient:
                     raise RuntimeError(f"OpenAI request failed: {retry_exc}") from retry_exc
             else:
                 raise RuntimeError(f"OpenAI request failed: {exc}") from exc
+        except RateLimitError as exc:
+            raise LLMRateLimitError(f"OpenAI request failed: {exc}") from exc
         except APIError as exc:
             raise RuntimeError(f"OpenAI request failed: {exc}") from exc
 

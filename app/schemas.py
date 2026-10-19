@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic.alias_generators import to_camel
 
 # ---------------------------------------------------------------------------
 # Shared / building-block schemas
@@ -630,17 +633,199 @@ class MessageReplyJobOut(BaseModel):
     backend_result: dict[str, Any] = Field(default_factory=dict)
 
 
-class ExecutiveBriefingJobRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+# ---------------------------------------------------------------------------
+# /ai/briefings/generate - Executive Briefing handoff (Main Backend -> AI Backend)
+# ---------------------------------------------------------------------------
 
-    organization_id: str = Field(alias="organizationId", min_length=1, max_length=200)
-    briefing_id: str = Field(alias="briefingId", min_length=1, max_length=200)
-    type: Literal["DAILY", "TEAM_CHALLENGES", "WEEKLY"]
-    period_start: str = Field(alias="periodStart", min_length=1, max_length=100)
-    period_end: str = Field(alias="periodEnd", min_length=1, max_length=100)
-    run_id: str | None = Field(default=None, alias="runId", min_length=1, max_length=200)
+BriefingType = Literal["TODAY", "TEAM_CHALLENGES", "WEEKLY_REVIEW"]
+FactAvailability = Literal["AVAILABLE", "PARTIAL", "UNAVAILABLE"]
+BriefingUnit = Literal["COUNT", "PERCENT", "CURRENCY_USD", "MINUTES", "HOURS", "SCORE", "TEXT"]
+BriefingSeverity = Literal["INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
 
 
-class ExecutiveBriefingJobOut(BaseModel):
-    briefing_id: str
-    backend_result: dict[str, Any] = Field(default_factory=dict)
+class _BriefingModel(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="ignore")
+
+
+def _parse_instant(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("must be an ISO-8601 instant") from exc
+    if parsed.tzinfo is None:
+        raise ValueError("must be an ISO-8601 instant with a UTC offset")
+    return parsed
+
+
+class BriefingPeriodIn(_BriefingModel):
+    """Kept as the exact strings sent: the response must echo them unchanged."""
+
+    start: str = Field(min_length=1, max_length=64)
+    end: str = Field(min_length=1, max_length=64)
+    timezone: str = Field(min_length=1, max_length=64)
+
+    @field_validator("start", "end")
+    @classmethod
+    def _instant(cls, value: str) -> str:
+        _parse_instant(value)
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def _iana(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("must be an IANA timezone") from exc
+        return value
+
+    @model_validator(mode="after")
+    def _ordered(self) -> "BriefingPeriodIn":
+        if _parse_instant(self.start) >= _parse_instant(self.end):
+            raise ValueError("period.start must be before period.end")
+        return self
+
+
+class BriefingRequesterIn(_BriefingModel):
+    user_id: str = Field(min_length=1, max_length=200)
+    name: str = Field(max_length=300)
+    language: str = Field(min_length=1, max_length=35)
+    scope_hash: str = Field(min_length=1, max_length=512)
+
+
+class BriefingOrganizationIn(_BriefingModel):
+    name: str = Field(max_length=300)
+    industry: str | None = Field(default=None, max_length=300)
+
+
+class BriefingAgentIn(_BriefingModel):
+    id: str = Field(min_length=1, max_length=200)
+    name: str = Field(max_length=200)
+    type: str = Field(max_length=100)
+    status: str = Field(max_length=50)
+
+
+class AgentPolicyDefaultsIn(_BriefingModel):
+    enabled: bool
+    approval_required: bool
+    concurrency_limit: int | None = None
+
+
+class AgentPolicyOverrideIn(_BriefingModel):
+    agent_id: str = Field(min_length=1, max_length=200)
+    enabled: bool
+    approval_required: bool
+    concurrency_limit: int | None = None
+
+
+class AgentPolicyIn(_BriefingModel):
+    defaults: AgentPolicyDefaultsIn
+    overrides: list[AgentPolicyOverrideIn] = Field(default_factory=list)
+
+
+class BriefingFactIn(_BriefingModel):
+    id: str = Field(min_length=1, max_length=1000)
+    source_type: str = Field(min_length=1, max_length=200)
+    source_id: str = Field(min_length=1, max_length=1000)
+    captured_at: str = Field(min_length=1, max_length=64)
+    data: dict[str, Any]
+
+
+class FactGroupIn(_BriefingModel):
+    availability: FactAvailability
+    items: list[BriefingFactIn] = Field(default_factory=list)
+
+
+class BriefingFactsIn(_BriefingModel):
+    tasks: FactGroupIn
+    meetings: FactGroupIn
+    action_proposals: FactGroupIn
+    source_analyses: FactGroupIn
+    agent_activity: FactGroupIn
+    sales: FactGroupIn
+    customers: FactGroupIn
+    support: FactGroupIn
+    finance: FactGroupIn
+    vendors: FactGroupIn
+    marketing: FactGroupIn
+    product_design: FactGroupIn
+    roi: FactGroupIn
+    ai_quality: FactGroupIn
+    strategic_notes: FactGroupIn
+
+
+class ExecutiveBriefingRequest(_BriefingModel):
+    schema_version: Literal["1.0"]
+    job_id: str = Field(min_length=1, max_length=300)
+    idempotency_key: str = Field(min_length=1, max_length=500)
+    organization_id: str = Field(min_length=1, max_length=200)
+    briefing_type: BriefingType
+    period: BriefingPeriodIn
+    requester: BriefingRequesterIn
+    organization: BriefingOrganizationIn
+    agents: list[BriefingAgentIn] = Field(default_factory=list)
+    agent_policy: AgentPolicyIn
+    facts: BriefingFactsIn
+    generated_at: str = Field(min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def _unique_fact_ids(self) -> "ExecutiveBriefingRequest":
+        seen: set[str] = set()
+        for group in BriefingFactsIn.model_fields:
+            for fact in getattr(self.facts, group).items:
+                if fact.id in seen:
+                    raise ValueError("fact ids must be unique across the request")
+                seen.add(fact.id)
+        return self
+
+
+class HeadlineMetricOut(_BriefingModel):
+    key: str = Field(max_length=128)
+    label: str = Field(max_length=300)
+    value: str | float
+    unit: BriefingUnit
+    direction: Literal["UP", "DOWN", "FLAT", "UNKNOWN"]
+    severity: BriefingSeverity
+    source_refs: list[str]
+
+
+class BriefingSectionItemOut(_BriefingModel):
+    id: str = Field(max_length=200)
+    label: str = Field(max_length=500)
+    detail: str | None = Field(default=None, max_length=5_000)
+    status: str | None = Field(default=None, max_length=100)
+    severity: BriefingSeverity
+    source_refs: list[str] = Field(min_length=1, max_length=100)
+    value: str | float | None = None
+    unit: BriefingUnit | None = None
+    recommendation_only: bool
+    proposal_id: str | None = None
+    proposal_action: Literal["APPROVE", "RETRY"] | None = None
+
+
+class BriefingSectionOut(_BriefingModel):
+    id: str
+    title: str = Field(max_length=300)
+    kind: Literal["TEXT", "LIST", "AGENT_CARDS", "DECISION_CARDS", "METRIC_GRID", "PROGRESS", "DONUT"]
+    availability: FactAvailability
+    summary: str | None = Field(default=None, max_length=4_000)
+    items: list[BriefingSectionItemOut] = Field(max_length=100)
+
+
+class SourceReferenceOut(_BriefingModel):
+    ref: str
+    source_type: str
+    source_id: str
+    captured_at: str
+
+
+class ExecutiveBriefingResponse(_BriefingModel):
+    job_id: str
+    briefing_type: BriefingType
+    period: BriefingPeriodIn
+    summary: str
+    trajectory: Literal["POSITIVE", "NEUTRAL", "NEGATIVE", "UNKNOWN"]
+    headline_metrics: list[HeadlineMetricOut] = Field(max_length=50)
+    sections: list[BriefingSectionOut]
+    source_refs: list[SourceReferenceOut] = Field(max_length=500)
+    confidence: float = Field(ge=0, le=1)

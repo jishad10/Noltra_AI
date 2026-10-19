@@ -549,7 +549,9 @@ How the AI Backend uses it:
 
 These exist but the Main Backend integration does not call them. They accept either
 the shared secret or a user bearer token:
-`POST /api/v1/ai/chief-of-staff/reply`, `POST /api/v1/ai/chief-of-staff/briefings`,
+`POST /api/v1/ai/chief-of-staff/reply`,
 `POST /api/v1/ai/agents/{agent_id}/heartbeat`, `POST /api/v1/ai/jobs/{job_id}/events`.
+Executive briefings use `POST /api/v1/ai/briefings/generate`, which has its own
+contract (see `AI_SERVICE_ROUTES_API.md`).
 `POST /api/v1/ai/actions/execution-results` accepts the shared secret and only
 acknowledges receipt.

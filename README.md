@@ -69,10 +69,11 @@ then invokes these service-authenticated worker endpoints:
 | AI worker endpoint | Writes back to the backend |
 | --- | --- |
 | `POST /api/v1/ai/chief-of-staff/reply` | AI message response and Agent Run events |
-| `POST /api/v1/ai/chief-of-staff/briefings` | Executive briefing, AI-derived metrics, and Agent Run events |
+| `POST /api/v1/ai/briefings/generate` | Nothing: returns the briefing as raw JSON for the backend to validate and persist |
 
-Both require `x-ai-actions-secret` and accept only backend-owned IDs and
-periods, never browser text or a user JWT. The chat UI renders stored
+Both require `x-ai-actions-secret` and never accept browser text or a user JWT.
+The briefing endpoint receives an authorized fact envelope from the backend and
+uses only those facts. The chat UI renders stored
 conversation replies, while cards for decisions, action proposals, metrics,
 notifications, and briefing sections are read from backend User APIs. This
 keeps approvals and execution state backend-authoritative.
@@ -86,6 +87,9 @@ keeps approvals and execution state backend-authoritative.
   orchestrator.py  AI Chief of Staff
   memory.py     Business context / conversation memory store
   briefing.py   Daily executive briefing generator
+  executive_briefing.py  Main Backend executive briefing pipeline (briefings/generate)
+  briefing_contract.py   Briefing section registry + final response validator
+  briefing_idempotency.py  Durable SQLite idempotency store for briefings
   llm.py        LLM client + shared tool-use loop
   agent_catalog.py  Local durable read model of the backend's agent catalog (§0)
 /app            FastAPI HTTP layer over /src

@@ -96,6 +96,16 @@ def require_service_secret(secret: str | None = Depends(ai_service_secret_scheme
     return AuthenticatedService()
 
 
+def require_briefing_service_secret(secret: str | None = Depends(ai_service_secret_scheme)) -> AuthenticatedService:
+    """Executive briefing handoff §1/§7: a missing or invalid shared secret is a 401."""
+    configured = settings.ai_actions_shared_secret
+    if not configured:
+        raise HTTPException(status_code=401, detail="AI_ACTIONS_SHARED_SECRET is not configured on the AI Backend.")
+    if not secret or not hmac.compare_digest(secret.encode(), configured.encode()):
+        raise HTTPException(status_code=401, detail="Missing or invalid x-ai-actions-secret header.")
+    return AuthenticatedService()
+
+
 def require_ai_service(
     x_ai_actions_secret: str | None = Header(default=None),
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),

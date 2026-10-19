@@ -41,6 +41,15 @@ class Settings(BaseSettings):
     analysis_cache_max_entries: int = 1000
     analysis_cache_ttl_seconds: float = 7 * 24 * 3600
 
+    # Executive briefings (POST /api/v1/ai/briefings/generate). Main Backend waits
+    # 60s, so the model gets 40s and a duplicate waits at most 50s for the first
+    # attempt. The lease outlives one attempt so a crashed one is retried.
+    briefing_idempotency_db_path: str = "data/briefing_idempotency.sqlite3"
+    briefing_idempotency_ttl_seconds: float = 7 * 24 * 3600
+    briefing_llm_timeout_seconds: float = 40.0
+    briefing_lease_seconds: float = 75.0
+    briefing_wait_seconds: float = 50.0
+
     @property
     def llm_configured(self) -> bool:
         return bool(self.openai_api_key)

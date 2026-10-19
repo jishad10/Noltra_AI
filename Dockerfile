@@ -37,7 +37,7 @@ WORKDIR /app
 
 COPY --from=builder --chown=app:app /app /app
 
-# Agent catalog + analysis cache are persisted here (see .env.example).
+# Agent catalog, analysis cache and briefing idempotency DB are persisted here (see .env.example).
 RUN mkdir -p /app/data && chown app:app /app/data
 VOLUME ["/app/data"]
 

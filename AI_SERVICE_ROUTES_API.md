@@ -526,24 +526,44 @@ in this MVP and simply acknowledges receipt.
 
 `historyLimit`: `1`–`100`, default `30`.
 
-### `POST /api/v1/ai/chief-of-staff/briefings`
+### `POST /api/v1/ai/briefings/generate`
 
-```json
-// request
-{
-  "organizationId": "org-1",
-  "briefingId": "weekly-2026-09-09",
-  "type": "WEEKLY",
-  "periodStart": "2026-09-02T00:00:00.000Z",
-  "periodEnd": "2026-09-09T23:59:59.999Z",
-  "runId": "briefing-weekly-2026-09-09"
-}
+Chief of Staff executive briefings (`TODAY`, `TEAM_CHALLENGES`, `WEEKLY_REVIEW`).
+The authoritative contract is the Main Backend's *AI Backend Executive Briefing
+Implementation Handoff*; this is a summary of how this service implements it.
 
-// response
-{ "briefing_id": "weekly-2026-09-09", "backend_result": {} }
-```
+- Auth: `x-ai-actions-secret` only. Missing or wrong secret is `401`.
+- Request: the Main Backend fact envelope (`schemaVersion: "1.0"`, `jobId`,
+  `idempotencyKey`, `organizationId`, `briefingType`, `period`, `requester`,
+  `organization`, `agents`, `agentPolicy`, all 15 `facts` groups, `generatedAt`).
+- Response: the raw briefing object (no wrapper): `jobId`, `briefingType`, `period`
+  (echoed exactly), `summary`, `trajectory`, `headlineMetrics`, every required
+  section in order, `sourceRefs`, `confidence`.
+- Only supplied facts are used. `UNAVAILABLE` groups produce empty `UNAVAILABLE`
+  sections, never zeros. Proposal decisions are derived from the supplied proposal
+  status: `PENDING` -> `APPROVE`, `FAILED` -> `RETRY`, `NEEDS_CLARIFICATION` is
+  recommendation-only. Every response passes `src/briefing_contract.validate_response`
+  before it is returned.
+- Without `OPENAI_API_KEY` the service returns a deterministic, fully grounded
+  briefing instead of calling a model.
+- Idempotent per `organizationId` + `idempotencyKey` (SQLite at
+  `BRIEFING_IDEMPOTENCY_DB_PATH`). Identical replay (ignoring `generatedAt` and
+  fact order) returns the stored response; a changed input is `409`; concurrent
+  duplicates wait for and return the first result.
+- Never calls the Main Backend.
 
-`type`: `DAILY`, `TEAM_CHALLENGES`, or `WEEKLY`.
+| HTTP | Meaning |
+| --- | --- |
+| `200` | Raw briefing |
+| `400` | Invalid request (body validation; values are never echoed) |
+| `401` | Missing/invalid shared secret |
+| `409` | `idempotencyKey` reused with different input |
+| `408` | Model timeout, or a duplicate still processing (retryable) |
+| `429` | Model rate limited (retryable) |
+| `500` / `503` | Generation failure / model unavailable (retryable) |
+
+`POST /api/v1/ai/chief-of-staff/briefings` (the legacy `DAILY | TEAM_CHALLENGES |
+WEEKLY` route that posted back to the Main Backend) has been removed.
 
 ### `POST /api/v1/ai/agents/{agent_id}/heartbeat`
 

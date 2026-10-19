@@ -70,8 +70,14 @@ then invokes these service-authenticated worker endpoints:
 | --- | --- |
 | `POST /api/v1/ai/chief-of-staff/reply` | AI message response and Agent Run events |
 | `POST /api/v1/ai/briefings/generate` | Nothing: returns the briefing as raw JSON for the backend to validate and persist |
+| `POST /api/v1/ai/chat` | Nothing: returns one chat turn (reply + `MESSAGE`, `CLARIFICATION`, `TASK_PROPOSAL`, or `MEETING_PROPOSAL`) as raw JSON |
 
-Both require `x-ai-actions-secret` and never accept browser text or a user JWT.
+All three require `x-ai-actions-secret` and never accept a user JWT.
+`/ai/chat` receives the organizer's message, recent history, and pending drafts
+from the backend; it may read one bounded page of older history from the
+backend's `olderMessagesPath`, but it never creates a task or meeting - a
+proposal is only ever prepared for the organizer to review and approve. Turns are
+idempotent per `idempotencyKey` in a durable SQLite store (`CHAT_IDEMPOTENCY_*`).
 The briefing endpoint receives an authorized fact envelope from the backend and
 uses only those facts. The chat UI renders stored
 conversation replies, while cards for decisions, action proposals, metrics,
@@ -89,7 +95,9 @@ keeps approvals and execution state backend-authoritative.
   briefing.py   Daily executive briefing generator
   executive_briefing.py  Main Backend executive briefing pipeline (briefings/generate)
   briefing_contract.py   Briefing section registry + final response validator
-  briefing_idempotency.py  Durable SQLite idempotency store for briefings
+  briefing_idempotency.py  Durable SQLite idempotency stores for briefings and chat turns
+  chat_turn.py  Main Backend AI chat turn pipeline (ai/chat)
+  chat_history.py  Bounded older-history page loader for chat turns
   llm.py        LLM client + shared tool-use loop
   agent_catalog.py  Local durable read model of the backend's agent catalog (§0)
 /app            FastAPI HTTP layer over /src

@@ -50,6 +50,17 @@ class Settings(BaseSettings):
     briefing_lease_seconds: float = 75.0
     briefing_wait_seconds: float = 50.0
 
+    # AI chat turns (POST /api/v1/ai/chat). The model budget (all model calls of
+    # one turn) and the duplicate wait must stay inside Main Backend's HTTP
+    # timeout; the lease outlives one attempt so a crashed one is retried.
+    chat_idempotency_db_path: str = "data/chat_idempotency.sqlite3"
+    chat_idempotency_ttl_seconds: float = 7 * 24 * 3600
+    chat_llm_timeout_seconds: float = 25.0
+    chat_lease_seconds: float = 45.0
+    chat_wait_seconds: float = 30.0
+    chat_history_timeout_seconds: float = 5.0
+    chat_history_page_limit: int = 50
+
     @property
     def llm_configured(self) -> bool:
         return bool(self.openai_api_key)

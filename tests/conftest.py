@@ -23,6 +23,7 @@ def _agent_catalog_store_path(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "agent_catalog_store_path", str(tmp_path / "agent_catalog.json"))
     monkeypatch.setattr(settings, "analysis_cache_path", str(tmp_path / "analysis_cache.json"))
     monkeypatch.setattr(settings, "briefing_idempotency_db_path", str(tmp_path / "briefing_idempotency.sqlite3"))
+    monkeypatch.setattr(settings, "chat_idempotency_db_path", str(tmp_path / "chat_idempotency.sqlite3"))
 
 
 def make_token(

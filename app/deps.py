@@ -4,7 +4,9 @@ from fastapi import Request
 
 from src.agent_catalog import AgentCatalogStore
 from src.agents import AgentRunner
-from src.briefing_idempotency import BriefingIdempotencyStore
+from src.briefing_idempotency import BriefingIdempotencyStore, ChatIdempotencyStore
+from src.chat_history import fetch_older_messages
+from src.chat_turn import HistoryLoader
 from src.idempotency import ResponseCache
 from src.llm import LLMClient
 from src.memory import MemoryStore
@@ -28,6 +30,14 @@ def get_analysis_cache(request: Request) -> ResponseCache:
 
 def get_briefing_store(request: Request) -> BriefingIdempotencyStore:
     return get_state(request).briefing_store
+
+
+def get_chat_store(request: Request) -> ChatIdempotencyStore:
+    return get_state(request).chat_store
+
+
+def get_chat_history_loader() -> HistoryLoader:
+    return fetch_older_messages
 
 
 def get_registry(request: Request) -> ToolRegistry:

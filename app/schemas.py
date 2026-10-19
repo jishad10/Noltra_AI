@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, Union
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -829,3 +829,268 @@ class ExecutiveBriefingResponse(_BriefingModel):
     sections: list[BriefingSectionOut]
     source_refs: list[SourceReferenceOut] = Field(max_length=500)
     confidence: float = Field(ge=0, le=1)
+
+
+# ---------------------------------------------------------------------------
+# /ai/chat - AI Chat turn contract (Main Backend -> AI Backend)
+# ---------------------------------------------------------------------------
+
+ChatSenderType = Literal["USER", "AI", "SYSTEM"]
+ChatDraftKind = Literal["TASK", "MEETING"]
+ChatInputType = Literal["text", "choice", "email", "datetime", "number"]
+
+
+class _ChatModel(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="ignore")
+
+
+class _ChatOutModel(BaseModel):
+    """Response models forbid unknown fields: a result is an exact whitelist."""
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
+
+
+def _iana(value: str) -> str:
+    try:
+        ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError("must be an IANA timezone") from exc
+    return value
+
+
+class ChatAgentIdentity(_ChatModel):
+    id: str = Field(min_length=1, max_length=200)
+    name: str = Field(min_length=1, max_length=200)
+    type: str = Field(min_length=1, max_length=100)
+    image_url: str | None = Field(default=None, max_length=2_000)
+
+
+class ChatMessageIn(_ChatModel):
+    id: str = Field(min_length=1, max_length=200)
+    sender_type: ChatSenderType
+    content: str = Field(max_length=20_000)
+    created_at: str = Field(min_length=1, max_length=64)
+    source_message_id: str | None = Field(default=None, max_length=200)
+    agent: ChatAgentIdentity | None = None
+
+    @field_validator("created_at")
+    @classmethod
+    def _instant(cls, value: str) -> str:
+        _parse_instant(value)
+        return value
+
+
+class ChatCurrentMessageIn(_ChatModel):
+    id: str = Field(min_length=1, max_length=200)
+    sender_type: Literal["USER"]
+    content: str = Field(min_length=1, max_length=20_000)
+    created_at: str = Field(min_length=1, max_length=64)
+
+    @field_validator("created_at")
+    @classmethod
+    def _instant(cls, value: str) -> str:
+        _parse_instant(value)
+        return value
+
+    @field_validator("content")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+
+class ChatQuestionOption(_ChatOutModel):
+    label: str = Field(min_length=1, max_length=200)
+    value: str = Field(min_length=1, max_length=200)
+
+
+class ChatClarificationQuestion(_ChatOutModel):
+    id: str = Field(min_length=1, max_length=200)
+    field: str = Field(min_length=1, max_length=100)
+    question: str = Field(min_length=1, max_length=1_000)
+    input_type: ChatInputType
+    required: bool
+    options: list[ChatQuestionOption] | None = Field(default=None, max_length=50)
+
+
+class PendingChatQuestionIn(_ChatModel):
+    """A question stored with an earlier draft; only read as context, so lenient."""
+
+    id: str | None = Field(default=None, max_length=200)
+    field: str | None = Field(default=None, max_length=100)
+    question: str | None = Field(default=None, max_length=1_000)
+
+
+class PendingChatDraftIn(_ChatModel):
+    id: str = Field(min_length=1, max_length=200)
+    kind: ChatDraftKind
+    status: Literal["NEEDS_CLARIFICATION", "READY"]
+    revision: int = Field(ge=0)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    questions: list[PendingChatQuestionIn] | None = Field(default=None, max_length=50)
+
+
+class ChatConversationIn(_ChatModel):
+    id: str = Field(min_length=1, max_length=200)
+    title: str = Field(default="", max_length=500)
+    selected_agent: ChatAgentIdentity
+
+
+class ChatHistoryPageIn(_ChatModel):
+    included: int = Field(ge=0)
+    has_older: bool
+    older_messages_cursor: str | None = Field(default=None, max_length=2_000)
+    older_messages_path: str | None = Field(default=None, max_length=2_000)
+
+
+class ChatContextIn(_ChatModel):
+    effective_timezone: str = Field(min_length=1, max_length=100)
+    language: str = Field(min_length=1, max_length=35)
+    current_time: str = Field(min_length=1, max_length=64)
+
+    @field_validator("effective_timezone")
+    @classmethod
+    def _timezone(cls, value: str) -> str:
+        return _iana(value)
+
+    @field_validator("current_time")
+    @classmethod
+    def _instant(cls, value: str) -> str:
+        _parse_instant(value)
+        return value
+
+
+class AiChatTurnRequest(_ChatModel):
+    schema_version: Literal["1.0"]
+    turn_id: str = Field(min_length=1, max_length=300)
+    idempotency_key: str = Field(min_length=1, max_length=500)
+    organization_id: str = Field(min_length=1, max_length=200)
+    conversation: ChatConversationIn
+    message: ChatCurrentMessageIn
+    recent_messages: list[ChatMessageIn] = Field(max_length=200)
+    history_page: ChatHistoryPageIn
+    pending_drafts: list[PendingChatDraftIn] = Field(default_factory=list, max_length=50)
+    context: ChatContextIn
+
+    @model_validator(mode="after")
+    def _current_message_at_most_once(self) -> "AiChatTurnRequest":
+        if sum(1 for m in self.recent_messages if m.id == self.message.id) > 1:
+            raise ValueError("the current message must appear at most once in recentMessages")
+        return self
+
+
+class ChatReplyOut(_ChatOutModel):
+    id: str = Field(min_length=1, max_length=300)
+    content: str = Field(min_length=1, max_length=8_000)
+    agent: ChatAgentIdentity
+
+    @field_validator("content")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("reply content must not be blank")
+        return value
+
+
+class MessageResultOut(_ChatOutModel):
+    type: Literal["MESSAGE"]
+
+
+class ChatDraftOut(_ChatOutModel):
+    id: str = Field(min_length=1, max_length=300)
+    kind: ChatDraftKind
+    payload: dict[str, Any]
+
+
+class ClarificationResultOut(_ChatOutModel):
+    type: Literal["CLARIFICATION"]
+    draft: ChatDraftOut
+    questions: list[ChatClarificationQuestion] = Field(min_length=1, max_length=20)
+
+
+class TaskProposalPayloadOut(_ChatOutModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=10_000)
+    assigned_to_user_id: str | None = None
+    department: Literal["SALES", "FINANCE", "OPERATIONS", "STRATEGY", "SUPPORT", "DESIGN", "MARKETING", "OTHER"] | None = None
+    priority: Literal["LOW", "MEDIUM", "HIGH"] | None = None
+    due_date: str | None = None
+    estimated_duration_minutes: int | None = Field(default=None, ge=0)
+    stakeholder_ids: list[str] | None = None
+    dependencies: list[dict[str, Any]] | None = None
+    required_attachments: list[dict[str, Any]] | None = None
+    reminder: dict[str, Any] | None = None
+    subtasks: list[dict[str, Any]] | None = None
+    tags: list[str] | None = None
+
+    @field_validator("due_date")
+    @classmethod
+    def _instant(cls, value: str | None) -> str | None:
+        if value is not None:
+            _parse_instant(value)
+        return value
+
+
+class MeetingProposalPayloadOut(_ChatOutModel):
+    platform: Literal["ZOOM", "GOOGLE_MEET"]
+    title: str = Field(min_length=1, max_length=200)
+    agenda: str | None = Field(default=None, max_length=2_000)
+    starts_at: str
+    duration_minutes: int | None = Field(default=None, ge=1, le=1_440)
+    timezone: str
+    invitees: list[str] | None = Field(default=None, max_length=100)
+    reminder_minutes_before_start: int | None = Field(default=None, ge=0)
+    send_bot: bool | None = None
+    bot_name: str | None = Field(default=None, max_length=100)
+
+    @field_validator("starts_at")
+    @classmethod
+    def _instant(cls, value: str) -> str:
+        _parse_instant(value)
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def _timezone(cls, value: str) -> str:
+        return _iana(value)
+
+    @field_validator("invitees")
+    @classmethod
+    def _emails(cls, value: list[str] | None) -> list[str] | None:
+        if any("@" not in email or email != email.strip() for email in value or []):
+            raise ValueError("invitees must be email addresses")
+        return value
+
+
+class TaskProposalResultOut(_ChatOutModel):
+    type: Literal["TASK_PROPOSAL"]
+    draft_id: str = Field(min_length=1, max_length=300)
+    proposal: TaskProposalPayloadOut
+
+
+class MeetingProposalResultOut(_ChatOutModel):
+    type: Literal["MEETING_PROPOSAL"]
+    draft_id: str = Field(min_length=1, max_length=300)
+    proposal: MeetingProposalPayloadOut
+
+
+ChatTurnResult = Annotated[
+    Union[MessageResultOut, ClarificationResultOut, TaskProposalResultOut, MeetingProposalResultOut],
+    Field(discriminator="type"),
+]
+
+
+class AiChatTurnResponse(_ChatOutModel):
+    schema_version: Literal["1.0"]
+    turn_id: str
+    conversation_id: str
+    in_reply_to_message_id: str
+    reply: ChatReplyOut
+    result: ChatTurnResult
+
+
+class ChatErrorOut(BaseModel):
+    code: str
+    message: str
+    retryable: bool

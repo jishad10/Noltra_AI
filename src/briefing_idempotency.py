@@ -37,6 +37,8 @@ class Claim:
 
 
 class BriefingIdempotencyStore:
+    _table = "briefing_idempotency"
+
     def __init__(self, path: str | Path | None = None, *, lease_seconds: float | None = None, ttl_seconds: float | None = None) -> None:
         self._path = Path(path or settings.briefing_idempotency_db_path)
         self._lease_seconds = lease_seconds if lease_seconds is not None else settings.briefing_lease_seconds
@@ -45,7 +47,7 @@ class BriefingIdempotencyStore:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
-                """CREATE TABLE IF NOT EXISTS briefing_idempotency (
+                f"""CREATE TABLE IF NOT EXISTS {self._table} (
                     key TEXT PRIMARY KEY,
                     fingerprint TEXT NOT NULL,
                     status TEXT NOT NULL,
@@ -66,13 +68,13 @@ class BriefingIdempotencyStore:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT fingerprint, status, response, lease_expires_at FROM briefing_idempotency WHERE key = ?", (key,)
+                f"SELECT fingerprint, status, response, lease_expires_at FROM {self._table} WHERE key = ?", (key,)
             ).fetchone()
             lease_expired = row is not None and row[1] == "PENDING" and row[0] == fingerprint and (row[3] or 0) < now
             if row is None or lease_expired:
-                conn.execute("DELETE FROM briefing_idempotency WHERE created_at < ? AND status = 'DONE'", (now - self._ttl_seconds,))
+                conn.execute(f"DELETE FROM {self._table} WHERE created_at < ? AND status = 'DONE'", (now - self._ttl_seconds,))
                 conn.execute(
-                    "INSERT OR REPLACE INTO briefing_idempotency (key, fingerprint, status, response, owner, lease_expires_at, created_at) "
+                    f"INSERT OR REPLACE INTO {self._table} (key, fingerprint, status, response, owner, lease_expires_at, created_at) "
                     "VALUES (?, ?, 'PENDING', NULL, ?, ?, ?)",
                     (key, fingerprint, owner, now + self._lease_seconds, now),
                 )
@@ -89,18 +91,32 @@ class BriefingIdempotencyStore:
         stored response either way so every duplicate returns the same body."""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT status, response FROM briefing_idempotency WHERE key = ?", (key,)).fetchone()
+            row = conn.execute(f"SELECT status, response FROM {self._table} WHERE key = ?", (key,)).fetchone()
             if row is not None and row[0] == "DONE":
                 return json.loads(row[1])
             conn.execute(
-                "UPDATE briefing_idempotency SET status = 'DONE', response = ?, owner = ?, lease_expires_at = NULL WHERE key = ?",
+                f"UPDATE {self._table} SET status = 'DONE', response = ?, owner = ?, lease_expires_at = NULL WHERE key = ?",
                 (json.dumps(response, ensure_ascii=False, separators=(",", ":")), owner, key),
             )
             return response
 
     def release(self, key: str, owner: str) -> None:
         with self._connect() as conn:
-            conn.execute("DELETE FROM briefing_idempotency WHERE key = ? AND owner = ? AND status = 'PENDING'", (key, owner))
+            conn.execute(f"DELETE FROM {self._table} WHERE key = ? AND owner = ? AND status = 'PENDING'", (key, owner))
+
+
+class ChatIdempotencyStore(BriefingIdempotencyStore):
+    """The same claim/lease store for AI chat turns (chat contract §10), in its
+    own table and database file."""
+
+    _table = "chat_idempotency"
+
+    def __init__(self, path: str | Path | None = None, *, lease_seconds: float | None = None, ttl_seconds: float | None = None) -> None:
+        super().__init__(
+            path or settings.chat_idempotency_db_path,
+            lease_seconds=lease_seconds if lease_seconds is not None else settings.chat_lease_seconds,
+            ttl_seconds=ttl_seconds if ttl_seconds is not None else settings.chat_idempotency_ttl_seconds,
+        )
 
 
 class _Connection:

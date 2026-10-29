@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chat Stream Test</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --text: #1b1f24; --muted: #6a737d; --border: #d8dee4;
+    --accent: #2f6feb; --ok: #1a7f37; --bad: #cf222e; --code: #f0f2f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1216; --panel: #171b21; --text: #e6edf3; --muted: #8b949e; --border: #2d333b;
+      --accent: #4c8dff; --ok: #3fb950; --bad: #f85149; --code: #1f242c;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, sans-serif; }
+  main { max-width: 900px; margin: 0 auto; padding: 24px 16px; display: grid; gap: 16px; }
+  h1 { font-size: 20px; margin: 0; }
+  section { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 10px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  input, textarea, select {
+    width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px;
+    background: var(--bg); color: var(--text); font: inherit;
+  }
+  textarea { min-height: 70px; resize: vertical; }
+  .grid { display: grid; gap: 12px; grid-template-columns: 1fr 1fr; }
+  .full { grid-column: 1 / -1; }
+  @media (max-width: 600px) { .grid { grid-template-columns: 1fr; } }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  button {
+    padding: 8px 16px; border: 0; border-radius: 6px; background: var(--accent); color: #fff;
+    font: inherit; font-weight: 600; cursor: pointer;
+  }
+  button.secondary { background: transparent; color: var(--text); border: 1px solid var(--border); }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { color: var(--muted); }
+  #log { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-height: 320px; overflow: auto; }
+  #log li { display: grid; grid-template-columns: 64px 1fr; gap: 8px; }
+  .t { color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
+  .who { font-weight: 600; }
+  .stage { font-size: 11px; color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; margin-left: 4px; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); }
+  #summary { white-space: pre-wrap; min-height: 1.5em; }
+  pre { background: var(--code); border-radius: 6px; padding: 12px; overflow: auto; max-height: 360px; margin: 0; font-size: 12px; }
+  .empty { color: var(--muted); font-style: italic; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Chat Stream Test</h1>
+
+  <section>
+    <div class="grid">
+      <div>
+        <label for="base">API base URL</label>
+        <input id="base" value="http://localhost:8001">
+      </div>
+      <div>
+        <label for="agent">Agent</label>
+        <select id="agent">
+          <option value="">Laura (orchestrator - all agents)</option>
+          <option>Stitch</option><option>Busy</option><option>Classy</option>
+          <option>Dexter</option><option>Happy</option><option>Sosi</option>
+        </select>
+      </div>
+      <div class="full">
+        <label for="token">Bearer token</label>
+        <input id="token" placeholder="eyJhbGciOiJIUzI1NiIs...">
+      </div>
+      <div class="full">
+        <label for="message">Message</label>
+        <textarea id="message">How is our sales pipeline looking and what tasks are still open?</textarea>
+      </div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button id="send">Send</button>
+      <button id="stop" class="secondary" disabled>Stop</button>
+      <span id="status">Idle</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Activity</h2>
+    <ul id="log"><li class="empty">Nothing yet.</li></ul>
+  </section>
+
+  <section>
+    <h2>Summary (streamed)</h2>
+    <div id="summary" class="empty">Nothing yet.</div>
+  </section>
+
+  <section>
+    <h2>Final result event</h2>
+    <pre id="result" class="empty">Nothing yet.</pre>
+  </section>
+</main>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const fields = ["base", "token", "agent"];
+  let controller = null;
+  let started = 0;
+
+  // Remember URL/token/agent between page loads (per browser only).
+  for (const id of fields) {
+    try { const v = localStorage.getItem("stream-test-" + id); if (v !== null) $(id).value = v; } catch {}
+    $(id).addEventListener("change", () => { try { localStorage.setItem("stream-test-" + id, $(id).value); } catch {} });
+  }
+
+  const elapsed = () => ((performance.now() - started) / 1000).toFixed(2) + "s";
+
+  function setStatus(text, cls = "") { $("status").textContent = text; $("status").className = cls; }
+
+  function addLog(who, stage, message, cls = "") {
+    const li = document.createElement("li");
+    const t = document.createElement("span"); t.className = "t"; t.textContent = elapsed();
+    const body = document.createElement("span");
+    const name = document.createElement("span"); name.className = "who"; name.textContent = who;
+    const tag = document.createElement("span"); tag.className = "stage"; tag.textContent = stage;
+    const msg = document.createElement("span"); msg.className = cls; msg.textContent = " " + message;
+    body.append(name, tag, msg);
+    li.append(t, body);
+    $("log").append(li);
+    $("log").scrollTop = $("log").scrollHeight;
+  }
+
+  function reset() {
+    $("log").replaceChildren();
+    $("summary").textContent = ""; $("summary").className = "";
+    $("result").textContent = "Waiting..."; $("result").className = "empty";
+  }
+
+  function handle(event, data) {
+    if (event === "activity") {
+      const cls = data.success === false ? "bad" : data.stage === "tool_finished" ? "ok" : "";
+      const extra = data.task ? ` - "${data.task}"` : data.duration_ms != null ? ` (${data.duration_ms} ms)` : "";
+      addLog(data.agent_display_name, data.stage, data.message + extra, cls);
+    } else if (event === "text_delta") {
+      $("summary").textContent += data.text;
+    } else if (event === "text_reset") {
+      $("summary").textContent = "";
+      addLog("Laura", "text_reset", "Discarded preamble text");
+    } else if (event === "result") {
+      $("summary").textContent = data.summary; // the final summary is authoritative
+      $("result").textContent = JSON.stringify(data, null, 2); $("result").className = "";
+      addLog("Laura", "result", "Final response received", "ok");
+    } else if (event === "error") {
+      $("result").textContent = JSON.stringify(data, null, 2); $("result").className = "bad";
+      addLog("Server", "error", `${data.status}: ${data.detail}`, "bad");
+    }
+  }
+
+  async function send() {
+    reset();
+    controller = new AbortController();
+    started = performance.now();
+    $("send").disabled = true; $("stop").disabled = false;
+    setStatus("Connecting...");
+
+    const body = { message: $("message").value };
+    if ($("agent").value) body.agent = $("agent").value;
+
+    try {
+      const res = await fetch($("base").value.replace(/\/$/, "") + "/api/v1/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + $("token").value.trim() },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+
+      // 400/401/422 come back as ordinary JSON before any stream starts.
+      if (!res.ok) {
+        const text = await res.text();
+        addLog("Server", String(res.status), text, "bad");
+        $("result").textContent = text; $("result").className = "bad";
+        setStatus(`HTTP ${res.status}`, "bad");
+        return;
+      }
+      const type = res.headers.get("content-type") || "";
+      if (!type.startsWith("text/event-stream")) {
+        addLog("Server", "warning", `Got "${type}", not text/event-stream - this server is running old code`, "bad");
+      }
+      setStatus("Streaming...");
+
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += value.replace(/\r\n/g, "\n");
+        let end;
+        while ((end = buffer.indexOf("\n\n")) !== -1) {
+          const block = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          const event = /^event: ?(.*)$/m.exec(block)?.[1] ?? "message";
+          const data = block.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.replace(/^data: ?/, "")).join("\n");
+          if (!data) continue; // ": ping" keep-alive
+          handle(event, JSON.parse(data));
+        }
+      }
+      setStatus(`Done in ${elapsed()}`, "ok");
+    } catch (err) {
+      if (err.name === "AbortError") setStatus(`Stopped at ${elapsed()}`);
+      else { addLog("Browser", "error", err.message, "bad"); setStatus("Failed", "bad"); }
+    } finally {
+      $("send").disabled = false; $("stop").disabled = true;
+      controller = null;
+    }
+  }
+
+  $("send").addEventListener("click", send);
+  $("stop").addEventListener("click", () => controller?.abort());
+  $("message").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) send(); });
+</script>
+</body>
+</html>

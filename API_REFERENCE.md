@@ -34,7 +34,7 @@ tool runs).
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | Service health check |
-| POST | `/api/v1/chat` | Talk to the AI Chief of Staff (main entry point) |
+| POST | `/api/v1/chat` | Talk to the AI Chief of Staff (main entry point; streamed as Server-Sent Events) |
 | POST | `/api/v1/recordings/analyze` | Analyze a call/Zoom/meeting transcript (analysis only - see below) |
 | POST | `/api/v1/ai/jobs/analyze-source` | Service-authenticated, stateless analysis of inline call/meeting context; returns `requestId`/`actions`/`analysis` JSON only |
 | POST | `/api/v1/ai/actions/refine` | Resolve one clarification answer into an action's payload, preserving its `actionId`/`actionType` |
@@ -126,6 +126,13 @@ Send it typed text or a transcribed voice note; the orchestrator
 classifies intent, delegates to one or more specialized agents, and
 returns one plain-language summary - never raw tool output.
 
+The response is streamed as
+[Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html)
+(`Content-Type: text/event-stream`) so the client can show what the AI is
+doing while it works, and the summary as it is written. The last event,
+`result`, carries the final response (see **Final result** below) - the
+same fields this route has always returned.
+
 Requires `Authorization: Bearer <access_token>` - see **Auth** above.
 `organization_id`/`user_id` come from the token, not the body.
 
@@ -149,7 +156,105 @@ To talk only with Sales, use `"agent": "Stitch"` (or
 (Customer Support), Busy (Operations), Dexter (Strategy), Happy (Design), and
 Sosi (Marketing).
 
-### Response `200`
+### Events
+
+| `event` | `data` | When |
+|---|---|---|
+| `activity` | `{stage, agent, agent_display_name, message, ...}` | Each progress step (see stages below) |
+| `text_delta` | `{text}` | The next fragment of the summary. Append it to what's shown so far |
+| `text_reset` | `{}` | Clear the streamed text - it was preamble before a tool call, not the answer |
+| `result` | `ChatResponse` (see **Final result** below) | Last event on success. Its `summary` is authoritative - replace the streamed text with it |
+| `error` | `{status, detail}` | Last event on failure: `503` model/config unavailable, `500` unexpected |
+
+The server also sends `: ping` comment lines every few seconds while it
+is quiet. `EventSource`-style parsers ignore them.
+
+**`activity` stages**
+
+| `stage` | `agent` | Extra fields | Example `message` |
+|---|---|---|---|
+| `planning` | `orchestrator` | | `Reading your request and deciding who should handle it` |
+| `delegating` | specialist id | `task` - the brief Laura gave the agent | `Handing this to Stitch` |
+| `tool_started` | specialist id | `tool` | `Stitch: Reviewing the deal pipeline` |
+| `tool_finished` | specialist id | `tool`, `success`, `duration_ms` | `Stitch: Reviewing the deal pipeline - done` |
+| `agent_finished` | specialist id | | `Stitch finished` |
+| `reviewing` | `orchestrator` | | `Reviewing the results` |
+
+`agent_display_name` is the persona (`Laura` for the orchestrator,
+`Stitch`, `Busy`, ...). Several agents can run at the same time, so
+group `activity` events by `agent` rather than assuming one at a time.
+Events never include tool arguments or tool output.
+
+### Example stream
+
+```text
+event: activity
+data: {"stage": "planning", "agent": "orchestrator", "agent_display_name": "Laura", "message": "Reading your request and deciding who should handle it"}
+
+event: activity
+data: {"stage": "delegating", "agent": "operations_agent", "agent_display_name": "Busy", "message": "Handing this to Busy", "task": "List the open onboarding tasks"}
+
+event: activity
+data: {"stage": "tool_started", "agent": "operations_agent", "agent_display_name": "Busy", "message": "Busy: Reviewing open tasks", "tool": "tasks.list_open_tasks"}
+
+event: activity
+data: {"stage": "tool_finished", "agent": "operations_agent", "agent_display_name": "Busy", "message": "Busy: Reviewing open tasks - done", "tool": "tasks.list_open_tasks", "success": true, "duration_ms": 41.2}
+
+event: activity
+data: {"stage": "agent_finished", "agent": "operations_agent", "agent_display_name": "Busy", "message": "Busy finished"}
+
+event: activity
+data: {"stage": "reviewing", "agent": "orchestrator", "agent_display_name": "Laura", "message": "Reviewing the results"}
+
+event: text_delta
+data: {"text": "Two onboarding"}
+
+event: text_delta
+data: {"text": " tasks are still open."}
+
+event: result
+data: {"request_id": "uuid", "summary": "Two onboarding tasks are still open.", "agent_results": [...], "pending_confirmations": [], "clarifying_question": null}
+```
+
+### Consuming it
+
+Browser `EventSource` only supports `GET`, so read the `POST` response
+body as a stream (or use a library such as `@microsoft/fetch-event-source`):
+
+```js
+const res = await fetch("/api/v1/chat", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+  body: JSON.stringify({ message }),
+});
+if (!res.ok) throw await res.json(); // 400/401/422 arrive as normal JSON, before any stream
+
+const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+let buffer = "";
+for (;;) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buffer += value;
+  let end;
+  while ((end = buffer.indexOf("\n\n")) !== -1) {
+    const block = buffer.slice(0, end);
+    buffer = buffer.slice(end + 2);
+    const event = /^event: (.*)$/m.exec(block)?.[1] ?? "message";
+    const data = /^data: (.*)$/m.exec(block)?.[1];
+    if (data === undefined) continue; // ": ping" keep-alive
+    const payload = JSON.parse(data);
+    if (event === "activity") showActivity(payload);
+    else if (event === "text_delta") appendSummary(payload.text);
+    else if (event === "text_reset") clearSummary();
+    else if (event === "result") showFinalResponse(payload); // ChatResponse
+    else if (event === "error") showError(payload);
+  }
+}
+```
+
+If the client disconnects, the turn is cancelled server-side.
+
+### Final result (`result` event data)
 
 | Field | Type | Description |
 |---|---|---|
@@ -274,6 +379,11 @@ orchestrator asks instead of guessing - `agent_results` stays empty and
 | `400` | `allowed_agents` contains an unknown agent name |
 | `503` | `OPENAI_API_KEY` or `JWT_ACCESS_SECRET` is not configured |
 | `422` | Request body fails validation (e.g. missing `message`) |
+
+These are ordinary JSON responses, returned before the stream starts.
+Once the stream has started (`200`), a failure arrives as an `error`
+event instead (`503` when the model is unavailable or not configured,
+`500` for anything unexpected).
 
 ---
 

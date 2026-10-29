@@ -53,7 +53,8 @@ task" therefore returns an explanation, not a task.
   "allowed_agents": ["operations_agent"]
 }
 
-// response
+// final `result` event data (the response is streamed as Server-Sent Events -
+// see API_REFERENCE.md for the `activity`, `text_delta`, `text_reset`, and `error` events)
 {
   "request_id": "uuid",
   "summary": "Two onboarding tasks are still open.",

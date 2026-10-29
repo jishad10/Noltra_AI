@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 
 import jwt
@@ -40,3 +41,20 @@ def make_token(
 
 def auth_headers(**kwargs) -> dict[str, str]:
     return {"Authorization": f"Bearer {make_token(**kwargs)}"}
+
+
+def sse_events(body: str) -> list[tuple[str, dict]]:
+    """Parse a /api/v1/chat Server-Sent Events body into (event, data) pairs, skipping keep-alives."""
+    events = []
+    for block in body.strip().split("\n\n"):
+        fields = dict(line.split(": ", 1) for line in block.splitlines() if not line.startswith(":"))
+        if "data" in fields:
+            events.append((fields.get("event", "message"), json.loads(fields["data"])))
+    return events
+
+
+def chat_result(body: str) -> dict:
+    """The final ChatResponse carried by the last `result` event of a /api/v1/chat stream."""
+    event, data = sse_events(body)[-1]
+    assert event == "result", (event, data)
+    return data

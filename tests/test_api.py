@@ -11,7 +11,7 @@ from src.memory import MemoryStore
 from src.orchestrator import Orchestrator
 from src.tools.registry import build_default_registry
 
-from .conftest import auth_headers
+from .conftest import auth_headers, chat_result
 from .fakes import ScriptedLLM, tool_call
 
 
@@ -93,7 +93,7 @@ def test_chat_delegates_and_returns_summary():
         headers=auth_headers(),
     )
     assert response.status_code == 200
-    body = response.json()
+    body = chat_result(response.text)
     assert body["summary"] == "Done - onboarding task created."
     assert body["agent_results"][0]["agent_name"] == "operations_agent"
     assert body["pending_confirmations"] == []
@@ -126,7 +126,7 @@ def test_chat_refuses_a_mutating_tool_even_when_the_model_calls_one():
     )
 
     assert response.status_code == 200
-    assert response.json()["pending_confirmations"] == []
+    assert chat_result(response.text)["pending_confirmations"] == []
     assert registry.logs == []
 
 
@@ -198,7 +198,7 @@ def test_chat_delegation_blocked_outside_allowed_agents():
         headers=auth_headers(),
     )
     assert response.status_code == 200
-    assert response.json()["agent_results"] == []
+    assert chat_result(response.text)["agent_results"] == []
 
 
 def test_chat_accepts_a_persona_name_to_select_one_specialist():
@@ -215,7 +215,7 @@ def test_chat_accepts_a_persona_name_to_select_one_specialist():
         headers=auth_headers(),
     )
     assert response.status_code == 200
-    assert response.json()["agent_results"][0]["agent_name"] == "sales_agent"
+    assert chat_result(response.text)["agent_results"][0]["agent_name"] == "sales_agent"
 
 
 def test_chat_rejects_an_unknown_persona_name():

@@ -95,6 +95,17 @@ class ToolRegistry:
         ctx: ToolContext,
         confirmed: bool = False,
     ) -> ToolResult:
+        return self.invoke_logged(name, args, ctx, confirmed)[0]
+
+    def invoke_logged(
+        self,
+        name: str,
+        args: dict[str, Any],
+        ctx: ToolContext,
+        confirmed: bool = False,
+    ) -> tuple[ToolResult, ToolCallLog]:
+        """invoke() that also returns this call's own log entry. Use it when calls run
+        in worker threads, where `logs[-1]` may belong to a concurrent call."""
         name = self.resolve_name(name)
         tool = self._tools[name]
         started = time.perf_counter()
@@ -115,15 +126,14 @@ class ToolRegistry:
                 result = ToolResult(False, error=str(exc))
 
         duration_ms = (time.perf_counter() - started) * 1000
-        self.logs.append(
-            ToolCallLog(
-                tool_name=name,
-                organization_id=ctx.organization_id,
-                agent_name=ctx.agent_name,
-                request_id=ctx.request_id,
-                input=args,
-                success=result.success,
-                duration_ms=duration_ms,
-            )
+        log = ToolCallLog(
+            tool_name=name,
+            organization_id=ctx.organization_id,
+            agent_name=ctx.agent_name,
+            request_id=ctx.request_id,
+            input=args,
+            success=result.success,
+            duration_ms=duration_ms,
         )
-        return result
+        self.logs.append(log)
+        return result, log

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import Any
 
+from .activity import EventSink, activity, ignore_events, tool_label
 from .llm import LLMClient, run_tool_use_loop
 from .tools.registry import ToolRegistry
 from .types import AgentResult, PendingConfirmation, RequestContext, ToolContext
@@ -341,8 +343,17 @@ class AgentRunner:
         self.registry = registry
         self.llm_client = llm_client
 
-    async def run(self, agent_name: str, task: str, ctx: RequestContext, business_context: str = "") -> AgentResult:
+    async def run(
+        self,
+        agent_name: str,
+        task: str,
+        ctx: RequestContext,
+        business_context: str = "",
+        on_event: EventSink | None = None,
+    ) -> AgentResult:
         agent = AGENTS[agent_name]
+        emit = on_event or ignore_events
+        display_name = agent.display_name or agent_name
         read_only = agent.read_only_only or ctx.read_only_only
         tool_specs = self.registry.openai_tools_for_categories(agent.tool_categories, read_only)
         tool_ctx = ToolContext(ctx.organization_id, ctx.user_id, agent_name, ctx.request_id, ctx.access_token)
@@ -362,12 +373,26 @@ class AgentRunner:
                     "error": "read-only request",
                 }
             confirmed = name in ctx.confirmed_tool_calls
-            result = self.registry.invoke(name, args, tool_ctx, confirmed)
-            # Safe without locking: invoke() is synchronous (no `await` inside it), so no other
-            # coroutine can interleave and append to registry.logs between invoke() and this read -
-            # logs[-1] is guaranteed to be *this* call's own log entry even when sibling agents
-            # are running concurrently under asyncio.gather in the orchestrator.
-            own_calls.append(self.registry.logs[-1])
+            label = tool_label(name)
+            await emit("activity", activity("tool_started", agent_name, display_name, f"{display_name}: {label}", tool=name))
+            # Tools make blocking HTTP calls (calendar, Meta), so run them off the event loop:
+            # otherwise sibling agents under the orchestrator's asyncio.gather wait on each
+            # other, and a streamed turn cannot flush its progress events. invoke_logged hands
+            # back this call's own log entry, since logs[-1] may now belong to a sibling.
+            result, log = await asyncio.to_thread(self.registry.invoke_logged, name, args, tool_ctx, confirmed)
+            own_calls.append(log)
+            await emit(
+                "activity",
+                activity(
+                    "tool_finished",
+                    agent_name,
+                    display_name,
+                    f"{display_name}: {label} - {'done' if result.success else 'failed'}",
+                    tool=name,
+                    success=result.success,
+                    duration_ms=round(log.duration_ms, 1),
+                ),
+            )
             if not result.success and result.error == "Confirmation required":
                 pending.append(PendingConfirmation(name, agent_name, args, result.display_message or ""))
             if result.success:

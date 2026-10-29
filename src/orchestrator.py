@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .activity import ORCHESTRATOR, ORCHESTRATOR_DISPLAY_NAME, EventSink, activity, ignore_events
 from .agents import AGENTS, AgentRunner, agent_descriptions
 from .llm import LLMClient, OpenAIChatClient, TerminateLoop, run_tool_use_loop
 from .memory import MemoryStore
@@ -130,16 +131,32 @@ class Orchestrator:
         self.llm_client = llm_client or OpenAIChatClient()
         self.runner = AgentRunner(self.registry, self.llm_client)
 
-    async def handle_user_input(self, input_text: str, ctx: RequestContext) -> OrchestratorResponse:
+    async def handle_user_input(
+        self,
+        input_text: str,
+        ctx: RequestContext,
+        on_event: EventSink | None = None,
+    ) -> OrchestratorResponse:
+        """`on_event` receives progress events for a streamed turn (see src/activity.py);
+        the returned response is the same either way."""
         text = " ".join(input_text.strip().split())
         if not text:
             return OrchestratorResponse(ctx.request_id, "Please tell me what you would like Noltra to handle.")
 
+        emit = on_event or ignore_events
         business_context = self.memory.get_relevant_context(ctx.organization_id, text)
         system = build_orchestrator_system_prompt(business_context, ctx.allowed_agents)
 
         agent_results: list[AgentResult] = []
         pending: list[PendingConfirmation] = []
+
+        async def on_loop_event(event: str, data: dict) -> None:
+            if event != "model_turn":
+                await emit(event, data)  # text_delta / text_reset: the summary as it is written
+            elif data["iteration"] == 0:
+                await emit("activity", activity("planning", ORCHESTRATOR, ORCHESTRATOR_DISPLAY_NAME, "Reading your request and deciding who should handle it"))
+            else:
+                await emit("activity", activity("reviewing", ORCHESTRATOR, ORCHESTRATOR_DISPLAY_NAME, "Reviewing the results"))
 
         async def execute_tool(name: str, args: dict) -> tuple[str, None]:
             if name == "ask_clarifying_question":
@@ -153,7 +170,13 @@ class Orchestrator:
                 # LLM's tool call args aren't guaranteed to obey the schema.
                 return f"Access denied: agent '{agent_name}' is not permitted for this request.", None
 
-            result = await self.runner.run(agent_name, args["task_description"], ctx, business_context)
+            display_name = AGENTS[agent_name].display_name or agent_name
+            await emit(
+                "activity",
+                activity("delegating", agent_name, display_name, f"Handing this to {display_name}", task=args["task_description"]),
+            )
+            result = await self.runner.run(agent_name, args["task_description"], ctx, business_context, on_event)
+            await emit("activity", activity("agent_finished", agent_name, display_name, f"{display_name} finished"))
             agent_results.append(result)
             pending.extend(result.pending_confirmations)
             return result.summary, None
@@ -170,6 +193,7 @@ class Orchestrator:
                 tools,
                 execute_tool,
                 max_iterations=6,
+                on_event=on_loop_event if on_event else None,
             )
 
         except TerminateLoop as term:

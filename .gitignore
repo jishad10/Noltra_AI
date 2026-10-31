@@ -9,9 +9,10 @@ wheels/
 # Virtual environments
 .venv
 
-.env
 
 # Local durable read model of the Main Backend agent catalog (contract §0) -
 # per-deployment state, not source.
 data/
 *.pem
+config.bat
+node_modules

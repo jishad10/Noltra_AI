@@ -10,6 +10,13 @@ def now_iso() -> str:
 
 
 @dataclass(frozen=True)
+class Attachment:
+    filename: str
+    # Model content parts holding the file. Private, so kept out of repr() and logs.
+    parts: tuple[dict[str, Any], ...] = field(repr=False)
+
+
+@dataclass(frozen=True)
 class RequestContext:
     organization_id: str
     user_id: str
@@ -20,6 +27,8 @@ class RequestContext:
     # Service-triggered analysis must never execute a task, meeting, CRM, or
     # provider side effect. It can use read-only tools and return/propose work.
     read_only_only: bool = False
+    # Files uploaded with this chat turn; the orchestrator and every delegated agent see them.
+    attachments: tuple[Attachment, ...] = ()
 
 
 @dataclass

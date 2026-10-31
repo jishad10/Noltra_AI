@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .activity import ORCHESTRATOR, ORCHESTRATOR_DISPLAY_NAME, EventSink, activity, ignore_events
 from .agents import AGENTS, AgentRunner, agent_descriptions
+from .attachments import DEFAULT_MESSAGE, user_content
 from .llm import LLMClient, OpenAIChatClient, TerminateLoop, run_tool_use_loop
 from .memory import MemoryStore
 from .tools.registry import ToolRegistry, build_default_registry
@@ -140,6 +141,8 @@ class Orchestrator:
         """`on_event` receives progress events for a streamed turn (see src/activity.py);
         the returned response is the same either way."""
         text = " ".join(input_text.strip().split())
+        if not text and ctx.attachments:
+            text = DEFAULT_MESSAGE
         if not text:
             return OrchestratorResponse(ctx.request_id, "Please tell me what you would like Noltra to handle.")
 
@@ -189,7 +192,7 @@ class Orchestrator:
             summary, _ = await run_tool_use_loop(
                 self.llm_client,
                 system,
-                text,
+                user_content(text, ctx.attachments),
                 tools,
                 execute_tool,
                 max_iterations=6,

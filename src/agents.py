@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .activity import EventSink, activity, ignore_events, tool_label
+from .attachments import user_content
 from .llm import LLMClient, run_tool_use_loop
 from .tools.registry import ToolRegistry
 from .types import AgentResult, PendingConfirmation, RequestContext, ToolContext
@@ -405,7 +406,7 @@ class AgentRunner:
         summary, data = await run_tool_use_loop(
             self.llm_client,
             agent.system_prompt(business_context),
-            task,
+            user_content(task, ctx.attachments),
             tool_specs,
             execute_tool,
             max_iterations=agent.max_tool_calls_per_run,

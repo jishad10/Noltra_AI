@@ -109,6 +109,7 @@ server {
     server_name si.noltra.ai;
 
     # Transcripts and source context are sent inline as JSON and can be large.
+    # Chat file uploads are limited to this too - keep CHAT_MAX_UPLOAD_BYTES in step.
     client_max_body_size 20M;
 
     location / {

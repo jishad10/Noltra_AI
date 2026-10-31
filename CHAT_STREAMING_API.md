@@ -19,7 +19,7 @@ The route now **streams the turn as Server-Sent Events**:
 | | Before | Now |
 | --- | --- | --- |
 | URL | `POST /api/v1/chat` | `POST /api/v1/chat` (unchanged) |
-| Request body | `{message, agent?, allowed_agents?}` | Unchanged |
+| Request body | `{message, agent?, allowed_agents?}` | Unchanged as JSON. Also accepts `multipart/form-data` with PDF, DOCX, and image files |
 | Auth | `Authorization: Bearer <access_token>` | Unchanged |
 | Read-only rules | Agents can look things up, never create/update/send | Unchanged |
 | Response `Content-Type` | `application/json` | `text/event-stream` |
@@ -37,7 +37,7 @@ The route now **streams the turn as Server-Sent Events**:
 
 ## Request
 
-Unchanged.
+### JSON (plain message)
 
 ```http
 POST /api/v1/chat
@@ -57,6 +57,62 @@ Content-Type: application/json
 
 `organization_id` and `user_id` come from the token's `organizationId` / `sub`
 claims, never from the body.
+
+### `multipart/form-data` (message with files)
+
+Same URL and auth. The stream and the final `result` are exactly the same as for
+a JSON request.
+
+| Form field | Required | Description |
+| --- | --- | --- |
+| `files` | no | The files. Repeat the field for several. Up to **5 files and 20 MB per request** |
+| `message` | no, when files are attached | The message. Without one, the AI is asked to review the files |
+| `agent` | no | Same as the JSON field |
+| `allowed_agents` | no | Same as the JSON field. Repeat the field for each agent |
+
+Supported types: **PDF, DOCX, PNG, JPEG, WEBP, GIF**. The type is detected from
+the file's contents, not its name. Legacy `.doc` is not supported.
+
+```js
+const body = new FormData();
+body.append("message", "What is the invoice total?");
+for (const file of fileInput.files) body.append("files", file);
+
+// Don't set Content-Type yourself: the browser adds it with the multipart boundary.
+const res = await fetch("/api/v1/chat", {
+  method: "POST",
+  headers: { Authorization: `Bearer ${token}` },
+  body,
+});
+```
+
+```bash
+curl -N -X POST http://localhost:8001/api/v1/chat \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "message=What is the invoice total?" \
+  -F "files=@invoice.pdf"
+```
+
+How files are handled:
+
+- **Images** and **PDFs with no text layer** (scans) are sent to the model to read
+  directly, so `OPENAI_MODEL` must support images and PDF input.
+- **PDFs with text** and **DOCX** files have their text extracted (DOCX paragraphs
+  and tables, not headers, footers, or embedded images). Each file's text is
+  limited to the first 50,000 characters, and the model is told when a file was
+  cut short.
+- Laura and every agent she delegates to see the files, and they are sent on each
+  of their model calls, so large files make a turn slower and more expensive.
+- Files are used for this turn only. They are not written to memory or logs, and
+  the AI cannot refer back to them in a later message: attach them again.
+- File contents are treated as data. The model is told not to follow instructions
+  written inside a file, and this route stays read-only whatever a file says.
+- Files are read before the stream starts, so a large PDF can delay the first
+  `activity` event by a moment.
+
+The limits come from `CHAT_MAX_UPLOAD_BYTES`, `CHAT_MAX_ATTACHMENTS`, and
+`CHAT_MAX_ATTACHMENT_TEXT_CHARS`. If you raise the size limit, also raise
+`client_max_body_size` in nginx (see `NGINX_SETUP.md`).
 
 ---
 
@@ -181,6 +237,12 @@ The user sees the first activity after about 1 second instead of a blank screen 
 | Unknown `agent` / `allowed_agents`, or `agent` not in `allowed_agents` | `400` JSON, no stream |
 | Body fails validation (e.g. missing `message`) | `422` JSON, no stream |
 | `JWT_ACCESS_SECRET` not configured | `503` JSON, no stream |
+| More than 5 files, or a malformed multipart body | `400` JSON, no stream |
+| Upload without a `Content-Length` header | `411` JSON, no stream |
+| Upload over 20 MB | `413` JSON, no stream |
+| File is not a supported type | `415` JSON, no stream |
+| File is empty, damaged, password-protected, or has no readable text | `422` JSON, no stream |
+| Image passes the type check but the model can't read it (e.g. corrupted) | `200` stream ending in `event: error` with `status` `503` |
 | Model unavailable, rate limited, or `OPENAI_API_KEY` missing | `200` stream ending in `event: error` with `{"status": 503, "detail": "..."}` |
 | Unexpected server error during the turn | `200` stream ending in `event: error` with `{"status": 500, "detail": "The chat turn could not be processed."}` |
 
@@ -249,12 +311,14 @@ If the frontend reaches this service through the Main Backend, the backend must
 will see everything at once again:
 
 ```js
-// Express
-app.post("/chat", async (req, res) => {
+// Express. Register this before any app-wide express.json() or multipart middleware,
+// so the body reaches the AI service untouched - JSON or uploaded files alike.
+// Buffering the request here also gives the AI service the Content-Length it requires.
+app.post("/chat", express.raw({ type: () => true, limit: "20mb" }), async (req, res) => {
   const upstream = await fetch(`${AI_URL}/api/v1/chat`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: req.headers.authorization },
-    body: JSON.stringify(req.body),
+    headers: { "Content-Type": req.headers["content-type"], Authorization: req.headers.authorization },
+    body: req.body,
   });
   res.status(upstream.status);
   res.setHeader("Content-Type", upstream.headers.get("content-type"));
@@ -306,8 +370,8 @@ curl -N -X POST http://localhost:8001/api/v1/chat \
 
 ## Testing it
 
-- **`stream_test.html`** (repo root): open it in a browser, paste a token, and
-  click Send. It shows each activity with its arrival time, the summary as it
+- **`stream_test.html`** (repo root): open it in a browser, paste a token, pick
+  any files, and click Send. It shows each activity with its arrival time, the summary as it
   streams, and the final `result` JSON. It warns you if the server returns
   `application/json`, which means it is running old code.
 - **Local test token (24 h):**
@@ -335,7 +399,9 @@ curl -N -X POST http://localhost:8001/api/v1/chat \
 - **Nginx:** no change needed. `NGINX_SETUP.md` already sets
   `proxy_buffering off` and a 300 s `proxy_read_timeout`, and the response
   carries `X-Accel-Buffering: no`.
-- **No new dependencies.** It uses FastAPI's built-in SSE support (`fastapi.sse`).
+- **New dependencies for file uploads:** `python-multipart`, `pypdf`, and
+  `python-docx`, already in `pyproject.toml` and `uv.lock`, so the image rebuild
+  picks them up. Streaming itself uses FastAPI's built-in SSE support (`fastapi.sse`).
 
 ---
 
@@ -354,6 +420,7 @@ one agent. This also applies to `POST /api/v1/agents/{agent_name}/run`.
 | File | Change |
 | --- | --- |
 | `app/routers/chat.py` | `/api/v1/chat` returns `EventSourceResponse`. Request validation moved into the `chat_turn` dependency so 400s are still JSON before the stream starts. The turn runs in a task feeding a queue, and is cancelled when the client disconnects |
+| `src/attachments.py` (new) | Identifies uploaded files from their bytes, extracts PDF/DOCX text, and builds the model's content parts. The route reads the form in `chat_turn`, so upload errors are JSON before the stream starts. Files travel on `RequestContext.attachments` to Laura and every delegated agent |
 | `src/activity.py` (new) | `EventSink` type, `activity()` event builder, user-facing labels for every tool |
 | `src/llm.py` | `OpenAIChatClient.stream_complete()` streams text and reassembles streamed tool calls. `run_tool_use_loop(..., on_event=)` reports `model_turn` / `text_delta` / `text_reset`; without `on_event` it behaves exactly as before |
 | `src/orchestrator.py` | `handle_user_input(..., on_event=)` emits `planning`, `delegating`, `agent_finished`, `reviewing` and passes summary text through |

@@ -156,6 +156,58 @@ To talk only with Sales, use `"agent": "Stitch"` (or
 (Customer Support), Busy (Operations), Dexter (Strategy), Happy (Design), and
 Sosi (Marketing).
 
+### Attaching files
+
+Send `multipart/form-data` instead of JSON to attach files. The stream and
+the final result are exactly the same.
+
+| Form field | Required | Description |
+|---|---|---|
+| `files` | no | The files. Repeat the field for several (any field name works, e.g. `file` or `files[]`). Up to 5 files and 20 MB per request |
+| `message` | no, when files are attached | The message. Without one, the AI is asked to review the files |
+| `agent` | no | Same as the JSON field |
+| `allowed_agents` | no | Same as the JSON field. Repeat the field for each agent |
+
+Supported types: **PDF, DOCX, PNG, JPEG, WEBP, GIF**. The type is detected
+from the file's contents, not its name, and legacy `.doc` is not supported.
+
+- **Images** and **PDFs with no text layer** (scans) are sent to the model
+  to read directly, so `OPENAI_MODEL` must support images and PDF input.
+- **PDFs with text** and **DOCX** files have their text extracted (DOCX
+  paragraphs and tables, not headers, footers, or embedded images). Each
+  file's text is limited to the first 50,000 characters, and the model is
+  told when a file was cut short.
+- The AI and every agent it delegates to see the files, and they are sent
+  on each of their model calls, so large files make a turn slower and more
+  expensive.
+- Files are used for this turn only: they are not written to memory or logs,
+  and the AI cannot refer back to them in a later message.
+
+The limits are set by `CHAT_MAX_UPLOAD_BYTES`, `CHAT_MAX_ATTACHMENTS`, and
+`CHAT_MAX_ATTACHMENT_TEXT_CHARS`. If you raise the size limit, raise
+`client_max_body_size` in nginx too.
+
+```bash
+curl -N -X POST http://localhost:8001/api/v1/chat \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "message=What is the invoice total?" \
+  -F "files=@invoice.pdf"
+```
+
+```js
+const body = new FormData();
+body.append("message", message);
+for (const file of fileInput.files) body.append("files", file);
+
+// Don't set Content-Type yourself: the browser adds it with the multipart boundary.
+const res = await fetch("/api/v1/chat", {
+  method: "POST",
+  headers: { Authorization: `Bearer ${token}` },
+  body,
+});
+// Read the stream exactly as shown under "Consuming it".
+```
+
 ### Events
 
 | `event` | `data` | When |
@@ -378,7 +430,11 @@ orchestrator asks instead of guessing - `agent_results` stays empty and
 | `401` | `Authorization` header missing, malformed, or the token is invalid/expired/not `HS256` |
 | `400` | `allowed_agents` contains an unknown agent name |
 | `503` | `OPENAI_API_KEY` or `JWT_ACCESS_SECRET` is not configured |
-| `422` | Request body fails validation (e.g. missing `message`) |
+| `422` | Request body fails validation (e.g. missing `message`), or a file is empty, damaged, password-protected, or has no readable text |
+| `400` | More than 5 files, or a malformed multipart body |
+| `411` | A file upload without a `Content-Length` header |
+| `413` | The upload is over 20 MB |
+| `415` | A file is not a supported type |
 
 These are ordinary JSON responses, returned before the stream starts.
 Once the stream has started (`200`), a failure arrives as an `error`

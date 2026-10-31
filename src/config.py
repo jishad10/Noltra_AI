@@ -61,6 +61,13 @@ class Settings(BaseSettings):
     chat_history_timeout_seconds: float = 5.0
     chat_history_page_limit: int = 50
 
+    # Files uploaded to POST /api/v1/chat. The size limit is for the whole request and
+    # matches client_max_body_size in NGINX_SETUP.md - raise them together.
+    chat_max_upload_bytes: int = 20 * 1024 * 1024
+    chat_max_attachments: int = 5
+    # Each file's text is re-sent on every model call of the turn, so this bounds cost.
+    chat_max_attachment_text_chars: int = 50_000
+
     @property
     def llm_configured(self) -> bool:
         return bool(self.openai_api_key)

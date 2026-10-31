@@ -45,6 +45,9 @@ anyway. A Task or Meeting is only ever created by an OWNER/ADMIN approving a sto
 action proposal, so no chat message can bypass that approval. Asking chat to "create a
 task" therefore returns an explanation, not a task.
 
+To attach PDF, DOCX, or image files, send `multipart/form-data` with the same fields
+plus `files` - see API_REFERENCE.md.
+
 ```json
 // request
 {

@@ -75,6 +75,10 @@
         <label for="message">Message</label>
         <textarea id="message">How is our sales pipeline looking and what tasks are still open?</textarea>
       </div>
+      <div class="full">
+        <label for="files">Files (optional): PDF, DOCX, PNG, JPEG, WEBP, GIF</label>
+        <input id="files" type="file" multiple accept=".pdf,.docx,.png,.jpg,.jpeg,.webp,.gif">
+      </div>
     </div>
     <div class="row" style="margin-top:12px">
       <button id="send">Send</button>
@@ -161,18 +165,28 @@
     $("send").disabled = true; $("stop").disabled = false;
     setStatus("Connecting...");
 
-    const body = { message: $("message").value };
-    if ($("agent").value) body.agent = $("agent").value;
+    const headers = { Authorization: "Bearer " + $("token").value.trim() };
+    let body;
+    if ($("files").files.length) {
+      // No Content-Type header here: the browser sets it, including the multipart boundary.
+      body = new FormData();
+      body.append("message", $("message").value);
+      if ($("agent").value) body.append("agent", $("agent").value);
+      for (const file of $("files").files) body.append("files", file);
+    } else {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify({ message: $("message").value, ...($("agent").value && { agent: $("agent").value }) });
+    }
 
     try {
       const res = await fetch($("base").value.replace(/\/$/, "") + "/api/v1/chat", {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: "Bearer " + $("token").value.trim() },
-        body: JSON.stringify(body),
+        headers,
+        body,
         signal: controller.signal,
       });
 
-      // 400/401/422 come back as ordinary JSON before any stream starts.
+      // 400/401/411/413/415/422 come back as ordinary JSON before any stream starts.
       if (!res.ok) {
         const text = await res.text();
         addLog("Server", String(res.status), text, "bad");

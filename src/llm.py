@@ -205,7 +205,7 @@ async def _model_turn(
 async def run_tool_use_loop(
     client: LLMClient,
     system: str,
-    user_message: str,
+    user_message: str | list[dict[str, Any]],
     tool_specs: list[dict[str, Any]],
     execute_tool: ExecuteTool,
     max_iterations: int = 6,

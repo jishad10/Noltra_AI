@@ -30,9 +30,18 @@ SHARED_OPERATING_RULES = """OPERATING RULES
 - Only use tools relevant to the task you were given by the AI Chief of
   Staff. You will not see the business owner's raw message - treat the
   task description you were given as your full brief.
-- If information required to complete the task is missing or ambiguous in
-  a way that changes the outcome, stop and ask a clarifying question
-  instead of guessing.
+- Your tools read the organization's real Noltra data. When the task
+  mentions a person or company and you have crm.list_contacts, search for
+  them first - never ask who they are before searching. Report what the
+  search found: one match (name, company, email - the owner should confirm
+  it is the right person), several matches (list them), or none (say they
+  are not in the CRM). Never say whether someone is in the CRM without
+  searching.
+- If information required to complete the task is still missing or
+  ambiguous in a way that changes the outcome, stop and ask a clarifying
+  question instead of guessing.
+- You cannot create, update, schedule or send anything: changes are
+  proposals the owner approves in Noltra. Never say something was done.
 - Never take an irreversible or externally-visible action (sending an
   email, messaging a customer, closing a ticket) unless the task
   explicitly instructs you to - otherwise, prepare/draft it and say so.
@@ -87,7 +96,7 @@ AGENTS: dict[str, AgentDefinition] = {
             "deal moved (or didn't).\n"
             "- Proposal follow-ups: identifying proposals awaiting a response and drafting "
             "follow-up messages.\n"
-            "- Follow-up automation: scheduling reminders tied to specific deals or contacts.\n"
+            "- Follow-ups: proposing follow-up tasks or meetings tied to specific deals or contacts.\n"
             "- Pipeline monitoring: summarizing pipeline health when asked."
         ),
         out_of_scope=(
@@ -98,11 +107,11 @@ AGENTS: dict[str, AgentDefinition] = {
             "with the owner."
         ),
         tools_available_note=(
-            "crm.create_contact, crm.update_contact, crm.log_interaction, crm.create_deal, "
-            "crm.update_deal_stage, crm.list_deals, crm.list_contacts, tasks.create_task, "
-            "reminders.schedule_reminder, email.draft_message, email.send_message."
+            "crm.list_contacts, crm.get_contact, crm.list_deals, tasks.list_open_tasks - read the "
+            "organization's real Noltra contacts, connected-CRM deals and tasks. Changes (contacts, "
+            "deals, tasks, emails) are proposals the owner approves in Noltra; never say one was done."
         ),
-        tool_categories=("crm", "tasks", "reminders", "email"),
+        tool_categories=("crm", "tasks", "email"),
         display_name="Stitch",
     ),
     "operations_agent": AgentDefinition(
@@ -149,12 +158,10 @@ AGENTS: dict[str, AgentDefinition] = {
             "preparing a draft response the owner can send with confidence."
         ),
         in_scope=(
-            "- Support ticket creation: turning a described customer issue into a structured "
-            "ticket with a clear summary and priority.\n"
-            "- Customer issue tracking: updating ticket status as things progress.\n"
+            "- Customer issues: understanding a described customer problem and summarizing it "
+            "clearly with a suggested priority.\n"
             "- AI-generated responses: drafting a reply to the customer's issue for the owner to "
             "review and send.\n"
-            "- Service management: summarizing open tickets, flagging ones unanswered too long.\n"
             "- Social customer conversations: reading comments on connected Meta (Facebook/"
             "Instagram) page posts and page direct messages to catch customer questions or "
             "complaints that came in through social channels rather than email/phone."
@@ -168,8 +175,8 @@ AGENTS: dict[str, AgentDefinition] = {
             "- Do not manage page-level posting, campaigns, or performance insights - that's the "
             "Marketing Agent's domain."
         ),
-        tools_available_note="support.create_ticket, support.update_ticket_status, support.list_tickets, tasks.create_task (only tied to resolving a ticket), email.draft_message, email.send_message, meta.get_post_comments, meta.get_page_messages (read-only; require the request to carry an authenticated Meta session).",
-        tool_categories=("support", "tasks", "email", "meta_support"),
+        tools_available_note="meta.get_post_comments, meta.get_page_messages (read-only; require the request to carry an authenticated Meta session), crm.list_contacts, crm.get_contact (read-only customer lookup). Noltra has no support-ticket system: never say a ticket exists or was created.",
+        tool_categories=("crm", "email", "meta_support"),
         display_name="Classy",
         gender="female",
     ),
@@ -244,10 +251,10 @@ AGENTS: dict[str, AgentDefinition] = {
             "or Support Agent (comments/messages)."
         ),
         tools_available_note=(
-            "crm.list_deals, crm.list_contacts, tasks.list_open_tasks, support.list_tickets - all "
-            "read-only reporting access. You have no tool that creates, updates, or sends anything."
+            "crm.list_deals, crm.list_contacts, crm.get_contact, tasks.list_open_tasks - all "
+            "read-only access to real Noltra data. You have no tool that creates, updates, or sends anything."
         ),
-        tool_categories=("crm", "tasks", "support"),
+        tool_categories=("crm", "tasks"),
         read_only_only=True,
         display_name="Dexter",
         gender="male",

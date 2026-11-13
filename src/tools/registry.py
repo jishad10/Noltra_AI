@@ -1,19 +1,18 @@
 from __future__ import annotations
 
-from . import calendar, crm, email, meta, reminders, support, tasks
+from . import calendar, crm, email, meta, tasks
 from .base import AgentTool, ToolRegistry
-from .store import MockDataStore
 
-__all__ = ["AgentTool", "ToolRegistry", "MockDataStore", "build_default_registry"]
+__all__ = ["AgentTool", "ToolRegistry", "build_default_registry"]
 
-_CATEGORY_MODULES = (crm, tasks, calendar, reminders, support, email, meta)
+# Every read goes to Main Backend; every write is a proposal (see tools/backend.py).
+_CATEGORY_MODULES = (crm, tasks, calendar, email, meta)
 
 
-def build_default_registry(store: MockDataStore | None = None) -> ToolRegistry:
+def build_default_registry() -> ToolRegistry:
     """Adding a new integration = add a module to _CATEGORY_MODULES. No other code changes."""
-    store = store or MockDataStore()
     registry = ToolRegistry()
     for module in _CATEGORY_MODULES:
-        for tool in module.build_tools(store):
+        for tool in module.build_tools():
             registry.register(tool)
     return registry

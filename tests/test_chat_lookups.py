@@ -391,3 +391,119 @@ def test_parsers_ignore_what_they_cannot_read():
         {"title": "C", "start": {"dateTime": "2026-10-18T06:00:00Z"}, "end": {"dateTime": "2026-10-18T07:00:00Z"}},
     ]})
     assert [e.title for e in events] == ["A", "C"]
+
+
+# ---------------------------------------------------------------------------
+# Customers mentioned in any request
+# ---------------------------------------------------------------------------
+
+JOHN = {"id": "c9", "name": "John Carter", "email": "john@carter.io", "company": "Carter & Co"}
+JOHN_TEXT = "I found John Carter (Carter & Co, john@carter.io) in your CRM. Is this the John you mean?"
+CLIENT_EXAMPLE = "Laura, I spoke with John. He wants a proposal by Friday. Follow up with him tomorrow."
+
+
+def _proposal_task(**extra) -> LLMTurn:
+    return _turn("TASK", "The task proposal is ready for your review.", "PROPOSAL", task={
+        "title": "Prepare proposal for John", "due_local_date": "2026-10-23", "due_local_time": "17:00"}, **extra)
+
+
+def test_task_mentioning_a_customer_asks_to_confirm_the_crm_match(service):
+    service.context.customers = {"john": [JOHN]}
+    service.llm = ScriptedLLM([_proposal_task(customer_mentions=["John", "Laura"], other_requests=["follow-up meeting with John tomorrow"])])
+
+    body = _ok(service, _with_requester(CLIENT_EXAMPLE))
+
+    assert [c[3] for c in service.context.calls if c[0] == "search"] == ["John"]  # never the agent herself
+    result = body["result"]
+    assert result["type"] == "CLARIFICATION"
+    assert result["draft"]["payload"]["title"] == "Prepare proposal for John"
+    [question] = result["questions"]
+    assert question == {
+        "id": "customer-crm-john", "field": "customer", "question": JOHN_TEXT, "inputType": "choice", "required": True,
+        "options": [{"label": "Yes, John Carter", "value": "john@carter.io"}, {"label": "No, someone else", "value": "NONE"}],
+    }
+    assert body["reply"]["content"] == f"{JOHN_TEXT}\n\nNext, I'll prepare: follow-up meeting with John tomorrow."
+
+
+def test_confirmed_customer_is_attached_to_the_task(service):
+    service.context.customers = {"john@carter.io": [JOHN], "john": [JOHN]}
+    draft = {"id": "chat-draft-task-001", "kind": "TASK", "status": "NEEDS_CLARIFICATION", "revision": 1,
+             "payload": {"title": "Prepare proposal for John"},
+             "questions": [{"id": "customer-crm-john", "field": "customer", "question": JOHN_TEXT, "inputType": "choice"}]}
+    service.llm = ScriptedLLM([_proposal_task(draft_ref="chat-draft-task-001", customer_mentions=["John"], confirmed_customers=["john@carter.io"])])
+
+    body = _ok(service, _with_requester("Yes", pendingDrafts=[draft]))
+
+    assert body["result"]["type"] == "TASK_PROPOSAL"
+    assert body["result"]["proposal"]["description"] == "Customer: John Carter (Carter & Co, john@carter.io)"
+    assert body["reply"]["content"] == "The task proposal is ready for your review."
+
+
+def test_confirmation_of_a_record_never_shown_is_not_trusted(service):
+    service.context.customers = {"john@carter.io": [JOHN], "john": [JOHN]}
+    service.llm = ScriptedLLM([_proposal_task(customer_mentions=["John"], confirmed_customers=["john@carter.io"])])
+
+    result = _ok(service, _with_requester(CLIENT_EXAMPLE))["result"]
+
+    assert result["type"] == "CLARIFICATION"
+    assert [q["id"] for q in result["questions"]] == ["customer-crm-john"]
+    assert "description" not in result["draft"]["payload"]
+
+
+def test_customer_not_in_crm_is_said_plainly_and_the_task_still_prepared(service):
+    service.llm = ScriptedLLM([_proposal_task(customer_mentions=["John"])])
+
+    body = _ok(service, _with_requester(CLIENT_EXAMPLE))
+
+    assert body["result"]["type"] == "TASK_PROPOSAL"
+    assert body["reply"]["content"] == (
+        "The task proposal is ready for your review.\n\nI couldn't find John in your CRM, so this isn't linked to a customer record."
+    )
+
+
+def test_none_of_these_stops_asking_about_that_customer(service):
+    service.context.customers = {"john": [JOHN]}
+    service.llm = ScriptedLLM([_proposal_task(customer_mentions=["John"], customers_not_in_crm=["John"])])
+    history = [
+        {"id": "m1", "senderType": "USER", "content": CLIENT_EXAMPLE, "createdAt": "2026-10-17T06:08:00.000Z"},
+        {"id": "m2", "senderType": "AI", "content": JOHN_TEXT, "createdAt": "2026-10-17T06:08:02.000Z"},
+    ]
+
+    result = _ok(service, _with_requester("No, a different John", recentMessages=history))["result"]
+
+    assert result["type"] == "TASK_PROPOSAL"
+
+
+def test_question_about_a_customer_confirms_before_answering(service):
+    service.context.customers = {"john": [JOHN, {**JOHN, "id": "c10", "email": "john@other.com", "company": "Other"}]}
+    service.llm = ScriptedLLM([_turn("CHAT", "John is a key account with an open proposal.", customer_mentions=["John"])])
+
+    body = _ok(service, _with_requester("How is John doing?"))
+
+    assert body["result"] == {"type": "MESSAGE"}
+    assert body["reply"]["content"].startswith('I found 2 matches for "John" in your CRM: 1) John Carter (Carter & Co, john@carter.io); 2) John Carter (Other, john@other.com).')
+
+
+def test_without_lookups_the_model_is_told_it_cannot_see_the_crm(service):
+    service.llm = ScriptedLLM([_turn()])
+
+    _ok(service, _request("Is John in the CRM?"))
+
+    assert "You cannot see the CRM or the calendar" in service.llm.calls[0]["system"]
+    assert "customer_mentions" not in str(service.llm.calls[0]["tools"])
+
+
+def test_customer_confirmed_for_a_task_is_not_asked_again_as_meeting_invitee(service):
+    service.context.customers = {"john@carter.io": [JOHN], "john": [JOHN]}
+    history = [
+        {"id": "m1", "senderType": "USER", "content": CLIENT_EXAMPLE, "createdAt": "2026-10-17T06:08:00.000Z"},
+        {"id": "m2", "senderType": "AI", "content": JOHN_TEXT, "createdAt": "2026-10-17T06:08:02.000Z"},
+    ]
+    service.llm = ScriptedLLM([_turn("MEETING", "The meeting proposal is ready for your review.", "PROPOSAL", confirmed_customers=["john@carter.io"],
+                                     meeting={"title": "Follow-up with John", "platform": "ZOOM", "start_local_date": "2026-10-18",
+                                              "start_local_time": "11:00", "invitees_without_email": ["John"]})])
+
+    result = _ok(service, _with_requester("Now prepare the follow-up for tomorrow 11am on Zoom", recentMessages=history))["result"]
+
+    assert result["type"] == "MEETING_PROPOSAL"
+    assert result["proposal"]["invitees"] == ["john@carter.io"]

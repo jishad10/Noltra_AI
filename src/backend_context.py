@@ -74,7 +74,8 @@ class BackendContextClient:
     def configured(self) -> bool:
         return bool(self._secret)
 
-    async def _get(self, organization_id: str, path: str, requester_user_id: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _get(self, organization_id: str, path: str, requester_user_id: str | None, params: dict[str, Any]) -> dict[str, Any]:
+        """`requester_user_id=None` only for a route that rejects it (CRM records)."""
         if not self._secret:
             raise BackendContextError(None, "The AI service secret is not configured.")
         url = f"{self._base_url}{_PREFIX}/{quote(organization_id, safe='')}{path}"
@@ -181,6 +182,34 @@ class BackendContextClient:
             "bufferMinutes": max(0, settings.chat_availability_buffer_minutes if buffer_minutes is None else buffer_minutes),
             "suggestionLimit": _clamp(settings.chat_availability_suggestion_limit if suggestion_limit is None else suggestion_limit, 1, 20),
             "conflictLimit": _clamp(conflict_limit, 1, 100),
+        })
+
+
+    # -- Connected CRM (HubSpot / Salesforce) --------------------------------
+
+    async def crm_objects(self, organization_id: str, requester_user_id: str, provider: str) -> dict[str, Any]:
+        return await self._get(organization_id, f"/crm/{quote(provider, safe='')}/objects", requester_user_id, {})
+
+    async def crm_schema(self, organization_id: str, requester_user_id: str, provider: str, object_type: str) -> dict[str, Any]:
+        path = f"/crm/{quote(provider, safe='')}/objects/{quote(object_type, safe='')}/schema"
+        return await self._get(organization_id, path, requester_user_id, {})
+
+    async def crm_records(
+        self,
+        organization_id: str,
+        provider: str,
+        object_type: str,
+        *,
+        page: int = 1,
+        limit: int = 20,
+        external_id: str | None = None,
+    ) -> dict[str, Any]:
+        # Main Backend's records route is organization-scoped and rejects requesterUserId.
+        path = f"/crm/{quote(provider, safe='')}/objects/{quote(object_type, safe='')}/records"
+        return await self._get(organization_id, path, None, {
+            "page": max(1, int(page)),
+            "limit": _clamp(limit, 1, 100),
+            "externalId": external_id,
         })
 
 

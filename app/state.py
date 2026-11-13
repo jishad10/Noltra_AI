@@ -8,7 +8,6 @@ from src.briefing_idempotency import BriefingIdempotencyStore, ChatIdempotencySt
 from src.idempotency import ResponseCache
 from src.llm import LLMClient, OpenAIChatClient
 from src.memory import MemoryStore
-from src.orchestrator import Orchestrator
 from src.tools.registry import ToolRegistry, build_default_registry
 
 
@@ -18,7 +17,6 @@ class AppState:
     memory: MemoryStore
     llm_client: LLMClient
     runner: AgentRunner
-    orchestrator: Orchestrator
     agent_catalog: AgentCatalogStore
     analysis_cache: ResponseCache
     briefing_store: BriefingIdempotencyStore
@@ -30,9 +28,8 @@ def build_app_state() -> AppState:
     memory = MemoryStore()
     llm_client = OpenAIChatClient()
     runner = AgentRunner(registry, llm_client)
-    orchestrator = Orchestrator(registry, memory, llm_client)
     agent_catalog = AgentCatalogStore()
     analysis_cache = ResponseCache()
     briefing_store = BriefingIdempotencyStore()
     chat_store = ChatIdempotencyStore()
-    return AppState(registry, memory, llm_client, runner, orchestrator, agent_catalog, analysis_cache, briefing_store, chat_store)
+    return AppState(registry, memory, llm_client, runner, agent_catalog, analysis_cache, briefing_store, chat_store)

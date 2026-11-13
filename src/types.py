@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any
 
 
 def now_iso() -> str:
@@ -96,13 +96,3 @@ class AgentRunLog:
     started_at: str
     completed_at: str
     outcome_summary: str
-
-
-@dataclass
-class DailyBriefing:
-    organization_id: str
-    date: str
-    summary: str
-    highlights: list[dict[str, str]]
-    recommendations: list[dict[str, Any]]
-    metrics: list[dict[str, str | int]]

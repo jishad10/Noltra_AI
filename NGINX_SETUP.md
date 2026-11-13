@@ -109,8 +109,9 @@ server {
     server_name si.noltra.ai;
 
     # Transcripts and source context are sent inline as JSON and can be large.
-    # Chat file uploads are limited to this too - keep CHAT_MAX_UPLOAD_BYTES in step.
-    client_max_body_size 20M;
+    # A chat turn with files carries up to CHAT_MAX_UPLOAD_BYTES (20 MB) of files
+    # plus the conversation JSON, so this sits above that limit.
+    client_max_body_size 30M;
 
     location / {
         proxy_pass http://127.0.0.1:8001;

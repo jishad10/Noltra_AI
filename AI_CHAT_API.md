@@ -1,0 +1,253 @@
+# AI Chat API — `POST /api/v1/ai/chat`
+
+The **one** chat API of the AI Backend. Main Backend calls it for every
+organizer message in **Ask Laura**. One model execution gives:
+
+- live progress and streamed answer text (SSE), or one JSON response;
+- PDF, DOCX and image understanding (multipart uploads);
+- conversation history and pending-draft awareness;
+- real customer, calendar and connected-CRM lookups;
+- clarification questions;
+- task, meeting and CRM-record-update proposals;
+- one final structured `AiChatTurnResponse`.
+
+`POST /api/v1/chat` and `POST /api/v1/ai/chief-of-staff/reply` were removed;
+this route replaces both.
+
+Customer and calendar behaviour (CRM matches, confirmation, free slots,
+clashes) is detailed in [CHAT_CRM_CALENDAR_LOOKUPS.md](CHAT_CRM_CALENDAR_LOOKUPS.md).
+
+## 1. Authentication
+
+```http
+x-ai-actions-secret: <shared-service-secret>
+```
+
+Compared in constant time. A forwarded `Authorization` header is ignored.
+Customer, calendar and CRM reads always use the service secret and the
+request's `requester.userId` — never an id from model output.
+
+## 2. Request
+
+### JSON
+
+`Content-Type: application/json`, body = `AiChatTurnRequest`:
+
+```ts
+type AiChatTurnRequest = {
+  schemaVersion: "1.0";
+  turnId: string;
+  idempotencyKey: string;
+  organizationId: string;
+  requester?: { userId: string; name?: string };   // enables lookups
+  conversation: { id: string; title: string; selectedAgent: AgentIdentity };
+  message: ChatMessage & { senderType: "USER" };
+  recentMessages: ChatMessage[];                     // chronological
+  historyPage: { included: number; hasOlder: boolean; olderMessagesCursor: string | null; olderMessagesPath?: string };
+  pendingDrafts: Array<{
+    id: string;
+    kind: "TASK" | "MEETING" | "CRM_RECORD_UPDATE";
+    status: "NEEDS_CLARIFICATION" | "READY";
+    revision: number;
+    payload: Record<string, unknown>;
+    questions?: ClarificationQuestion[];             // echo them unchanged
+  }>;
+  context: { effectiveTimezone: string; language: string; currentTime: string };
+};
+```
+
+### Multipart (with files)
+
+`Content-Type: multipart/form-data`. The same request, one form field per
+top-level property:
+
+- `schemaVersion`, `turnId`, `idempotencyKey`, `organizationId`: plain strings;
+- `requester`, `conversation`, `message`, `recentMessages`, `historyPage`,
+  `pendingDrafts`, `context`: JSON-encoded strings;
+- files: repeated `files` parts.
+
+The form is turned back into the exact `AiChatTurnRequest` before validation.
+
+| File rule | Limit |
+|---|---|
+| Count | at most 5 |
+| Size | at most 20 MB combined |
+| Types | PDF, DOCX, PNG, JPEG, WEBP, GIF — detected from the bytes, not the name |
+| Rejected | empty, damaged, password-protected, unsupported, over-count, oversized |
+
+Document text is extracted with a bounded length (50,000 characters per file);
+a scanned PDF without text and images go to the vision model. The files are
+sent with the current message in the **same** model turn. Files are temporary:
+nothing is stored and nothing is logged.
+
+## 3. Response
+
+| `Accept` header | Response |
+|---|---|
+| `text/event-stream` | SSE stream ending in one `result` or `error` event |
+| anything else | the raw JSON `AiChatTurnResponse` |
+
+### SSE
+
+Headers: `Content-Type: text/event-stream; charset=utf-8`,
+`Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`.
+
+| Event | Data | Meaning |
+|---|---|---|
+| `activity` | `{stage, agent, agent_display_name, message, tool?, success?}` | Progress. `stage`: `planning`, `tool_started`, `tool_finished`, `reviewing`. Never prompts, arguments or private data. |
+| `text_delta` | `{text}` | Temporary fragment of the reply. The final `reply.content` is authoritative. |
+| `text_reset` | `{}` | Discard the streamed text so far. |
+| `: ping` | (comment) | Sent whenever 15 seconds pass without another event. |
+| `result` | the complete `AiChatTurnResponse` | Exactly one, on success. Last event. |
+| `error` | `{code, message, retryable, detail}` | Exactly one, on failure after the stream started. Last event. `detail` repeats `message`. |
+
+A turn emits progress such as:
+
+```text
+event: activity
+data: {"stage":"planning","agent":"chief_of_staff","agent_display_name":"Laura","message":"Reading your message"}
+
+event: activity
+data: {"stage":"tool_started","agent":"chief_of_staff","agent_display_name":"Laura","message":"Checking your CRM and calendar","tool":"context_check"}
+
+event: activity
+data: {"stage":"tool_finished","agent":"chief_of_staff","agent_display_name":"Laura","message":"Checking your CRM and calendar","tool":"context_check","success":true}
+
+event: activity
+data: {"stage":"reviewing","agent":"chief_of_staff","agent_display_name":"Laura","message":"Preparing the reply"}
+
+event: text_delta
+data: {"text":"I found kongkon (kongkon@gmail.com) in "}
+
+event: result
+data: {"schemaVersion":"1.0","turnId":"...","conversationId":"...","inReplyToMessageId":"...","reply":{...},"result":{...}}
+```
+
+A client that disconnects cancels the model and lookup work; nothing partial
+is stored.
+
+### `AiChatTurnResponse`
+
+```ts
+type AiChatTurnResponse = {
+  schemaVersion: "1.0";
+  turnId: string;                 // = request.turnId
+  conversationId: string;         // = request.conversation.id
+  inReplyToMessageId: string;     // = request.message.id
+  reply: { id: string; content: string; agent: AgentIdentity };  // agent = selectedAgent, exactly
+  result:
+    | { type: "MESSAGE" }
+    | { type: "CLARIFICATION"; draft: { id; kind: "TASK" | "MEETING" | "CRM_RECORD_UPDATE"; payload }; questions: ClarificationQuestion[] }
+    | { type: "TASK_PROPOSAL"; draftId: string; proposal: TaskPayload }
+    | { type: "MEETING_PROPOSAL"; draftId: string; proposal: MeetingPayload }
+    | { type: "CRM_RECORD_UPDATE_PROPOSAL"; draftId: string; proposal: CrmRecordUpdatePayload };
+};
+```
+
+Limits that match Main Backend's validator: at most **10** questions per
+clarification and **20** options per question.
+
+The reply never says a task, meeting or CRM change was created, sent or
+executed — only that a proposal is ready for review.
+
+## 4. Proposals
+
+### Task / meeting
+
+Unchanged fields, plus an optional `customerId`:
+
+- the exact Main Backend customer id from the organizer-confirmed CRM match
+  (a 24-character id) — never an email, name, provider id or a guess;
+- kept across clarification turns;
+- **only sent when `CHAT_EMIT_CUSTOMER_ID=true`** on the AI Backend. Turn it on
+  once the deployed Main Backend accepts `customerId` on task and meeting
+  drafts (it rejects unknown fields).
+
+### `CRM_RECORD_UPDATE_PROPOSAL`
+
+```json
+{
+  "type": "CRM_RECORD_UPDATE_PROPOSAL",
+  "draftId": "chat-draft-crm-6ad98d2badd382b9eb0fe947",
+  "proposal": {
+    "provider": "HUBSPOT",
+    "objectType": "deals",
+    "externalId": "d-77",
+    "properties": { "amount": 1250, "dealstage": "closedwon" },
+    "expectedProviderUpdatedAt": "2026-11-12T08:00:00.000Z"
+  }
+}
+```
+
+Before this is returned, the AI Backend re-reads from Main Backend:
+
+1. the object schema (`.../crm/{provider}/objects/{objectType}/schema`) — every
+   property must exist and be writable; values are converted to the field's
+   type, and option fields to one of their real option **values** (an option
+   label such as "Closed Won" becomes `closedwon`);
+2. the record (`.../records?externalId=...`) — it must exist; properties it
+   already has are dropped, so only changes are proposed;
+   `expectedProviderUpdatedAt` is the record's `providerUpdatedAt`.
+
+| Situation | Result |
+|---|---|
+| Record, object or provider unknown | `CLARIFICATION` (`externalId` / `objectType` / `provider`) |
+| Unknown or read-only field | `CLARIFICATION` asking which field |
+| Invalid option | `CLARIFICATION` with the real options as choices |
+| No permission to read the object (403) | `MESSAGE` explaining it |
+| Record or schema can't be read | `MESSAGE` — no unverified proposal |
+| Nothing would change | `MESSAGE` |
+
+The AI Backend never calls HubSpot or Salesforce and never executes the
+update. Main Backend validates, the organizer approves, Main Backend executes.
+
+## 5. Idempotency
+
+Shared by both transports, keyed by `organizationId` + `idempotencyKey`. The
+fingerprint covers the structured request (except `context.currentTime`),
+`requester`, and each file's SHA-256, name and size.
+
+| Case | Result |
+|---|---|
+| Identical replay | the stored response (SSE: the stored `result`) |
+| Concurrent duplicate | waits for the first; never a second model run |
+| Same key, different input | `409` before any stream |
+| Failure or disconnect | nothing stored; a retry runs again |
+
+## 6. Errors before the stream
+
+Bounded JSON `{code, message, retryable}`:
+
+| HTTP | Code | Retryable |
+|---|---|---|
+| 400 | `INVALID_CHAT_REQUEST` (bad JSON, field, or multipart) | no |
+| 401 | `UNAUTHORIZED` | no |
+| 409 | `IDEMPOTENCY_CONFLICT` | no |
+| 413 | `UPLOAD_TOO_LARGE` | no |
+| 415 | `UNSUPPORTED_FILE_TYPE` | no |
+| 422 | `INVALID_ATTACHMENT`, `CHAT_RESULT_INVALID`, `CHAT_RESULT_UNAVAILABLE` | no |
+| 408 | `CHAT_TIMEOUT` | yes |
+| 429 | `RATE_LIMITED` | yes |
+| 500 | `INTERNAL_ERROR` | yes |
+| 503 | `MODEL_UNAVAILABLE` | yes |
+
+After the stream started, the same codes arrive as one `error` event.
+
+## 7. Configuration
+
+AI Backend:
+
+| Setting | Default | |
+|---|---|---|
+| `BACKEND_API_URL` | — | Main Backend **host only**, e.g. `https://api.noltra.ai` (no `/api`) |
+| `AI_ACTIONS_SHARED_SECRET` | — | Shared with Main Backend |
+| `CHAT_EMIT_CUSTOMER_ID` | `false` | See §4 |
+| `CHAT_LLM_TIMEOUT_SECONDS` | `25` | Model budget per turn |
+
+Main Backend:
+
+| Setting | Value |
+|---|---|
+| `AI_CHAT_STREAM_PATH` | `/api/v1/ai/chat` (its default — remove any override pointing at `/api/v1/chat`) |
+| `AI_CHAT_TIMEOUT_MS` | ≥ `32000` (JSON transport) |
+| `AI_CHAT_STREAM_TIMEOUT_MS` | `300000` |

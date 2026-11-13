@@ -3,18 +3,17 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from app.deps import get_llm_client, get_memory, get_orchestrator, get_registry, get_runner
+from app.deps import get_llm_client, get_memory, get_registry, get_runner
 from app.main import app
 from src.agents import AgentRunner
 from src.config import settings
 from src.llm import LLMTurn
 from src.memory import MemoryStore
-from src.orchestrator import Orchestrator
 from src.tools.registry import build_default_registry
 from src.types import ToolContext
 
-from .conftest import auth_headers, make_token
-from .fakes import ScriptedLLM, tool_call
+from .conftest import make_token
+from .fakes import ScriptedLLM
 
 
 def make_client(script: list[LLMTurn]) -> TestClient:
@@ -22,12 +21,10 @@ def make_client(script: list[LLMTurn]) -> TestClient:
     memory = MemoryStore()
     llm = ScriptedLLM(script)
     runner = AgentRunner(registry, llm)
-    orchestrator = Orchestrator(registry, memory, llm)
 
     app.dependency_overrides[get_registry] = lambda: registry
     app.dependency_overrides[get_memory] = lambda: memory
     app.dependency_overrides[get_runner] = lambda: runner
-    app.dependency_overrides[get_orchestrator] = lambda: orchestrator
     app.dependency_overrides[get_llm_client] = lambda: llm
     return TestClient(app)
 
@@ -57,22 +54,6 @@ def test_meta_tools_registered_and_scoped_correctly():
 # ---------------------------------------------------------------------------
 # Request-level JWT handling (chat endpoint)
 # ---------------------------------------------------------------------------
-
-
-def test_chat_without_authorization_header_is_401():
-    client = make_client([])
-    response = client.post("/api/v1/chat", json={"message": "Create a task"})
-    assert response.status_code == 401
-
-
-def test_chat_with_invalid_authorization_header_is_401():
-    client = make_client([])
-    response = client.post(
-        "/api/v1/chat",
-        json={"message": "hi"},
-        headers={"Authorization": "Bearer not-a-real-token"},
-    )
-    assert response.status_code == 401
 
 
 def test_meta_tool_without_token_fails_cleanly():
@@ -243,49 +224,3 @@ def test_calendar_list_events_maps_filters_and_relays_errors(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_chat_token_reaches_meta_tool(monkeypatch):
-    captured = {}
-
-    def fake_get(url, headers=None, params=None, timeout=None):
-        captured["headers"] = headers
-
-        class _Resp:
-            status_code = 200
-
-            def json(self):
-                return {"data": {"metadata": {"pages": []}}}
-
-        return _Resp()
-
-    monkeypatch.setattr("src.tools.meta.httpx.get", fake_get)
-
-    client = make_client(
-        [
-            LLMTurn(content=None, tool_calls=[tool_call("delegate_to_agent", {"agent_name": "marketing_agent", "task_description": "Check our Meta connection"})]),
-            LLMTurn(content=None, tool_calls=[tool_call("meta.get_connection", {})]),
-            LLMTurn(content="No pages connected yet.", tool_calls=[]),
-            LLMTurn(content="No pages connected yet.", tool_calls=[]),
-        ]
-    )
-    token = make_token()
-    response = client.post(
-        "/api/v1/chat",
-        json={"message": "Check our Meta connection"},
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    assert response.status_code == 200
-    assert captured["headers"]["Authorization"] == f"Bearer {token}"
-
-
-def test_chat_identity_comes_from_token_not_body():
-    client = make_client(
-        [
-            LLMTurn(content="Hi there.", tool_calls=[]),
-        ]
-    )
-    response = client.post(
-        "/api/v1/chat",
-        json={"message": "hi"},
-        headers=auth_headers(user_id="user-42", organization_id="org-42"),
-    )
-    assert response.status_code == 200

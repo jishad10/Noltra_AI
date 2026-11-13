@@ -1,4 +1,4 @@
-"""Files uploaded with a chat turn (POST /api/v1/chat).
+"""Files uploaded with a chat turn (POST /api/v1/ai/chat).
 
 Files are identified from their bytes, never from the client's filename or content
 type. Their contents are private and untrusted: they are never logged or stored in

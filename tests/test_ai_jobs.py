@@ -10,14 +10,12 @@ from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from app.deps import get_agent_catalog, get_analysis_cache, get_llm_client, get_memory, get_orchestrator, get_registry
+from app.deps import get_agent_catalog, get_analysis_cache, get_llm_client
 from app.main import app
 from src.agent_catalog import AgentCatalogEntry, AgentCatalogError, AgentCatalogStore
 from src.config import settings
 from src.idempotency import ResponseCache
 from src.llm import LLMTurn
-from src.memory import MemoryStore
-from src.tools.registry import build_default_registry
 
 from .conftest import auth_headers
 from .fakes import ScriptedLLM, tool_call
@@ -550,52 +548,3 @@ def test_event_status_is_derived_from_event_type_and_chief_of_staff_is_allowed(s
     agent = service.catalog.get_active_agent(None, "CHIEF_OF_STAFF")
     assert agent is not None and agent.version == 5
     assert service.event(_event("AGENT_UPSERTED", 6, None)).status_code == 422
-
-
-# ---------------------------------------------------------------------------
-# Legacy chief-of-staff reply (outside the integration contract)
-# ---------------------------------------------------------------------------
-
-
-class FakeGateway:
-    def __init__(self) -> None:
-        self.events: list[tuple[str, dict]] = []
-
-    async def report_agent_run(self, organization_id: str, event: dict):
-        self.events.append((event["runId"], event))
-        return {"accepted": True}
-
-    async def message_context(self, organization_id: str, message_id: str, history_limit: int):
-        return {"conversationId": "conversation-1", "message": {"id": message_id, "content": "What needs attention today?"}}
-
-    async def store_message_response(self, organization_id: str, response: dict):
-        self.response = response
-        return {"id": "response-db-id"}
-
-
-def test_chief_of_staff_reply_reads_backend_context_and_persists_response(monkeypatch):
-    registry = build_default_registry()
-    memory = MemoryStore()
-    llm = ScriptedLLM([LLMTurn(content="Two items need your attention today.", tool_calls=[])])
-    from src.orchestrator import Orchestrator
-
-    app.dependency_overrides[get_registry] = lambda: registry
-    app.dependency_overrides[get_memory] = lambda: memory
-    app.dependency_overrides[get_llm_client] = lambda: llm
-    app.dependency_overrides[get_orchestrator] = lambda: Orchestrator(registry, memory, llm)
-    gateway = FakeGateway()
-    monkeypatch.setattr("app.routers.ai_jobs._gateway", lambda: gateway)
-    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
-
-    try:
-        response = TestClient(app).post(
-            "/api/v1/ai/chief-of-staff/reply", headers=SECRET,
-            json={"organizationId": "org-1", "messageId": "message-1"},
-        )
-    finally:
-        app.dependency_overrides.clear()
-
-    assert response.status_code == 200
-    assert gateway.response["sourceMessageId"] == "message-1"
-    assert gateway.response["content"] == "Two items need your attention today."
-    assert [event[1]["status"] for event in gateway.events] == ["RUNNING", "COMPLETED"]

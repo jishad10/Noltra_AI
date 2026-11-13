@@ -49,31 +49,6 @@ class AgentResultOut(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class ChatRequest(BaseModel):
-    message: str = Field(..., description="Typed message or transcribed voice note text")
-    agent: str | None = Field(
-        default=None,
-        description=(
-            "Optional conversation target: 'orchestrator' (or 'Laura') lets the Chief of Staff route across all six agents; "
-            "use a stable id such as 'sales_agent' or a persona name such as 'Stitch' to restrict the turn to one specialist."
-        ),
-    )
-    allowed_agents: list[str] | None = Field(
-        default=None,
-        description="Optional advanced restriction to a subset of stable ids or persona names. Omit to allow every agent (default).",
-    )
-
-
-class ChatResponse(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    request_id: str
-    summary: str
-    agent_results: list[AgentResultOut] = Field(default_factory=list)
-    pending_confirmations: list[PendingConfirmationOut] = Field(default_factory=list)
-    clarifying_question: str | None = None
-
-
 # ---------------------------------------------------------------------------
 # /recordings/analyze
 # ---------------------------------------------------------------------------
@@ -192,20 +167,6 @@ class EntityFactOut(BaseModel):
     id: str
     fact: str
     timestamp: str
-
-
-# ---------------------------------------------------------------------------
-# /briefing
-# ---------------------------------------------------------------------------
-
-
-class DailyBriefingOut(BaseModel):
-    organization_id: str
-    date: str
-    summary: str
-    highlights: list[dict[str, str]]
-    recommendations: list[dict[str, Any]]
-    metrics: list[dict[str, Any]]
 
 
 # ---------------------------------------------------------------------------
@@ -608,31 +569,6 @@ class JobEventRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class MessageReplyJobRequest(BaseModel):
-    """A backend-owned message to answer.
-
-    The request deliberately contains references only.  The worker fetches the
-    message and its bounded history with its service credential, rather than
-    trusting text, a user id, or a browser token supplied by a client.
-    """
-
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
-
-    organization_id: str = Field(alias="organizationId", min_length=1, max_length=200)
-    message_id: str = Field(alias="messageId", min_length=1, max_length=200)
-    response_id: str | None = Field(default=None, alias="responseId", min_length=1, max_length=200)
-    run_id: str | None = Field(default=None, alias="runId", min_length=1, max_length=200)
-    history_limit: int = Field(default=30, alias="historyLimit", ge=1, le=100)
-
-
-class MessageReplyJobOut(BaseModel):
-    response_id: str
-    run_id: str
-    content: str
-    agent: AIAgentRef
-    backend_result: dict[str, Any] = Field(default_factory=dict)
-
-
 # ---------------------------------------------------------------------------
 # /ai/briefings/generate - Executive Briefing handoff (Main Backend -> AI Backend)
 # ---------------------------------------------------------------------------
@@ -836,7 +772,7 @@ class ExecutiveBriefingResponse(_BriefingModel):
 # ---------------------------------------------------------------------------
 
 ChatSenderType = Literal["USER", "AI", "SYSTEM"]
-ChatDraftKind = Literal["TASK", "MEETING"]
+ChatDraftKind = Literal["TASK", "MEETING", "CRM_RECORD_UPDATE"]
 ChatInputType = Literal["text", "choice", "email", "datetime", "number"]
 
 
@@ -911,7 +847,7 @@ class ChatClarificationQuestion(_ChatOutModel):
     question: str = Field(min_length=1, max_length=1_000)
     input_type: ChatInputType
     required: bool
-    options: list[ChatQuestionOption] | None = Field(default=None, max_length=50)
+    options: list[ChatQuestionOption] | None = Field(default=None, max_length=20)
 
 
 class PendingChatQuestionIn(_ChatModel):
@@ -1016,7 +952,7 @@ class ChatDraftOut(_ChatOutModel):
 class ClarificationResultOut(_ChatOutModel):
     type: Literal["CLARIFICATION"]
     draft: ChatDraftOut
-    questions: list[ChatClarificationQuestion] = Field(min_length=1, max_length=20)
+    questions: list[ChatClarificationQuestion] = Field(min_length=1, max_length=10)
 
 
 class TaskProposalPayloadOut(_ChatOutModel):
@@ -1033,6 +969,8 @@ class TaskProposalPayloadOut(_ChatOutModel):
     reminder: dict[str, Any] | None = None
     subtasks: list[dict[str, Any]] | None = None
     tags: list[str] | None = None
+    # Main Backend customer id, only from a CRM search result the organizer confirmed.
+    customer_id: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{24}$")
 
     @field_validator("due_date")
     @classmethod
@@ -1053,6 +991,7 @@ class MeetingProposalPayloadOut(_ChatOutModel):
     reminder_minutes_before_start: int | None = Field(default=None, ge=0)
     send_bot: bool | None = None
     bot_name: str | None = Field(default=None, max_length=100)
+    customer_id: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{24}$")
 
     @field_validator("starts_at")
     @classmethod
@@ -1085,8 +1024,29 @@ class MeetingProposalResultOut(_ChatOutModel):
     proposal: MeetingProposalPayloadOut
 
 
+class CrmRecordUpdatePayloadOut(_ChatOutModel):
+    provider: Literal["HUBSPOT", "SALESFORCE"]
+    object_type: str = Field(min_length=1, max_length=100)
+    external_id: str = Field(min_length=1, max_length=200)
+    properties: dict[str, Any] = Field(min_length=1, max_length=50)
+    expected_provider_updated_at: str | None = None
+
+    @field_validator("expected_provider_updated_at")
+    @classmethod
+    def _instant(cls, value: str | None) -> str | None:
+        if value is not None:
+            _parse_instant(value)
+        return value
+
+
+class CrmRecordUpdateProposalResultOut(_ChatOutModel):
+    type: Literal["CRM_RECORD_UPDATE_PROPOSAL"]
+    draft_id: str = Field(min_length=1, max_length=200)
+    proposal: CrmRecordUpdatePayloadOut
+
+
 ChatTurnResult = Annotated[
-    Union[MessageResultOut, ClarificationResultOut, TaskProposalResultOut, MeetingProposalResultOut],
+    Union[MessageResultOut, ClarificationResultOut, TaskProposalResultOut, MeetingProposalResultOut, CrmRecordUpdateProposalResultOut],
     Field(discriminator="type"),
 ]
 

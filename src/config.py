@@ -64,12 +64,17 @@ class Settings(BaseSettings):
     # Context API). Only used when Main Backend sends `requester.userId`. Each
     # lookup has its own HTTP timeout; a failed lookup falls back to asking.
     chat_context_timeout_seconds: float = 5.0
-    chat_max_lookup_rounds: int = 3
+    # A CRM edit needs objects, fields and the record before it can be submitted.
+    chat_max_lookup_rounds: int = 4
     chat_availability_buffer_minutes: int = 15
     chat_availability_suggestion_limit: int = 5
+    # Put the confirmed Main Backend customer id on task/meeting proposals as
+    # `customerId`. Main Backend rejects unknown payload fields, so turn this on
+    # only once the deployed Main Backend accepts `customerId`.
+    chat_emit_customer_id: bool = False
 
-    # Files uploaded to POST /api/v1/chat. The size limit is for the whole request and
-    # matches client_max_body_size in NGINX_SETUP.md - raise them together.
+    # Files uploaded to POST /api/v1/ai/chat: the combined size of the files, matching
+    # Main Backend's limit and client_max_body_size in NGINX_SETUP.md - raise them together.
     chat_max_upload_bytes: int = 20 * 1024 * 1024
     chat_max_attachments: int = 5
     # Each file's text is re-sent on every model call of the turn, so this bounds cost.

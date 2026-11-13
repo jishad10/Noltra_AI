@@ -7,7 +7,7 @@ All request/response bodies are JSON. Most endpoints carry no auth layer
 by design - the doc scopes auth/org management to the surrounding app
 (see `NOLTRA_AI_AGENT_INSTRUCTIONS.md` §13).
 
-`POST /api/v1/chat` and `POST /api/v1/agents/{agent_name}/run` are the
+`POST /api/v1/agents/{agent_name}/run` and `POST /api/v1/recordings/analyze` are the
 exception: both **require**
 
 ```http
@@ -34,7 +34,7 @@ tool runs).
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | Service health check |
-| POST | `/api/v1/chat` | Talk to the AI Chief of Staff (main entry point; streamed as Server-Sent Events) |
+| POST | `/api/v1/ai/chat` | The one chat API: JSON or streamed (SSE), with files - see [AI_CHAT_API.md](AI_CHAT_API.md) |
 | POST | `/api/v1/recordings/analyze` | Analyze a call/Zoom/meeting transcript (analysis only - see below) |
 | POST | `/api/v1/ai/jobs/analyze-source` | Service-authenticated, stateless analysis of inline call/meeting context; returns `requestId`/`actions`/`analysis` JSON only |
 | POST | `/api/v1/ai/actions/refine` | Resolve one clarification answer into an action's payload, preserving its `actionId`/`actionType` |
@@ -42,7 +42,7 @@ tool runs).
 | POST | `/api/v1/ai/agents/{agentId}/heartbeat` | Forward an AI agent heartbeat to the backend internal gateway (optional observability, not consumed by Main Backend) |
 | POST | `/api/v1/ai/jobs/{jobId}/events` | Forward validated AI job progress to the backend internal gateway (optional observability, not consumed by Main Backend) |
 | GET | `/api/v1/agents` | List specialized agents |
-| POST | `/api/v1/agents/{agent_name}/run` | Run one agent directly (bypasses the orchestrator) |
+| POST | `/api/v1/agents/{agent_name}/run` | Run one agent directly (read-only) |
 | GET | `/api/v1/tools` | List every registered tool |
 | GET | `/api/v1/tools/agent/{agent_name}` | List tools scoped to one agent |
 | GET | `/api/v1/memory/{organization_id}/context` | Get relevant business context for a query |
@@ -50,7 +50,6 @@ tool runs).
 | GET | `/api/v1/memory/{organization_id}/facts` | List stored entity facts |
 | POST | `/api/v1/memory/{organization_id}/facts` | Upsert an entity fact |
 | GET | `/api/v1/memory/{organization_id}/tool-calls` | Audit log of tool calls |
-| GET | `/api/v1/briefing/{organization_id}` | Generate the daily executive briefing |
 
 ## AI gateway job workflow
 
@@ -116,330 +115,6 @@ Service health check, including whether the LLM provider is configured.
   "llm_configured": true
 }
 ```
-
----
-
-## POST `/api/v1/chat`
-
-The single entry point for the AI agent layer (build instructions §5).
-Send it typed text or a transcribed voice note; the orchestrator
-classifies intent, delegates to one or more specialized agents, and
-returns one plain-language summary - never raw tool output.
-
-The response is streamed as
-[Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html)
-(`Content-Type: text/event-stream`) so the client can show what the AI is
-doing while it works, and the summary as it is written. The last event,
-`result`, carries the final response (see **Final result** below) - the
-same fields this route has always returned.
-
-Requires `Authorization: Bearer <access_token>` - see **Auth** above.
-`organization_id`/`user_id` come from the token, not the body.
-
-### Request body
-
-| Field | Type | Required | Description |
-|---|---|---|---|
-| `message` | string | yes | Typed message or transcribed voice note text |
-| `agent` | string \| null | no | Conversation target. Omit it, or use `orchestrator`/`Laura`, for the Chief of Staff to choose among all six agents. Use a stable id such as `sales_agent` or persona name such as `Stitch` to select one specialist. |
-| `allowed_agents` | string[] \| null | no | Advanced restriction to stable ids or persona names. `null`/omitted = every agent allowed. An unknown name is a `400`; delegating outside the list is refused rather than executed. |
-
-```json
-{
-  "message": "I just closed the deal with Acme Corp for $12,000, set up their onboarding, and send them a welcome email",
-  "agent": "orchestrator"
-}
-```
-
-To talk only with Sales, use `"agent": "Stitch"` (or
-`"agent": "sales_agent"`). The six personas are Stitch (Sales), Classy
-(Customer Support), Busy (Operations), Dexter (Strategy), Happy (Design), and
-Sosi (Marketing).
-
-### Attaching files
-
-Send `multipart/form-data` instead of JSON to attach files. The stream and
-the final result are exactly the same.
-
-| Form field | Required | Description |
-|---|---|---|
-| `files` | no | The files. Repeat the field for several (any field name works, e.g. `file` or `files[]`). Up to 5 files and 20 MB per request |
-| `message` | no, when files are attached | The message. Without one, the AI is asked to review the files |
-| `agent` | no | Same as the JSON field |
-| `allowed_agents` | no | Same as the JSON field. Repeat the field for each agent |
-
-Supported types: **PDF, DOCX, PNG, JPEG, WEBP, GIF**. The type is detected
-from the file's contents, not its name, and legacy `.doc` is not supported.
-
-- **Images** and **PDFs with no text layer** (scans) are sent to the model
-  to read directly, so `OPENAI_MODEL` must support images and PDF input.
-- **PDFs with text** and **DOCX** files have their text extracted (DOCX
-  paragraphs and tables, not headers, footers, or embedded images). Each
-  file's text is limited to the first 50,000 characters, and the model is
-  told when a file was cut short.
-- The AI and every agent it delegates to see the files, and they are sent
-  on each of their model calls, so large files make a turn slower and more
-  expensive.
-- Files are used for this turn only: they are not written to memory or logs,
-  and the AI cannot refer back to them in a later message.
-
-The limits are set by `CHAT_MAX_UPLOAD_BYTES`, `CHAT_MAX_ATTACHMENTS`, and
-`CHAT_MAX_ATTACHMENT_TEXT_CHARS`. If you raise the size limit, raise
-`client_max_body_size` in nginx too.
-
-```bash
-curl -N -X POST http://localhost:8001/api/v1/chat \
-  -H "Authorization: Bearer $TOKEN" \
-  -F "message=What is the invoice total?" \
-  -F "files=@invoice.pdf"
-```
-
-```js
-const body = new FormData();
-body.append("message", message);
-for (const file of fileInput.files) body.append("files", file);
-
-// Don't set Content-Type yourself: the browser adds it with the multipart boundary.
-const res = await fetch("/api/v1/chat", {
-  method: "POST",
-  headers: { Authorization: `Bearer ${token}` },
-  body,
-});
-// Read the stream exactly as shown under "Consuming it".
-```
-
-### Events
-
-| `event` | `data` | When |
-|---|---|---|
-| `activity` | `{stage, agent, agent_display_name, message, ...}` | Each progress step (see stages below) |
-| `text_delta` | `{text}` | The next fragment of the summary. Append it to what's shown so far |
-| `text_reset` | `{}` | Clear the streamed text - it was preamble before a tool call, not the answer |
-| `result` | `ChatResponse` (see **Final result** below) | Last event on success. Its `summary` is authoritative - replace the streamed text with it |
-| `error` | `{status, detail}` | Last event on failure: `503` model/config unavailable, `500` unexpected |
-
-The server also sends `: ping` comment lines every few seconds while it
-is quiet. `EventSource`-style parsers ignore them.
-
-**`activity` stages**
-
-| `stage` | `agent` | Extra fields | Example `message` |
-|---|---|---|---|
-| `planning` | `orchestrator` | | `Reading your request and deciding who should handle it` |
-| `delegating` | specialist id | `task` - the brief Laura gave the agent | `Handing this to Stitch` |
-| `tool_started` | specialist id | `tool` | `Stitch: Reviewing the deal pipeline` |
-| `tool_finished` | specialist id | `tool`, `success`, `duration_ms` | `Stitch: Reviewing the deal pipeline - done` |
-| `agent_finished` | specialist id | | `Stitch finished` |
-| `reviewing` | `orchestrator` | | `Reviewing the results` |
-
-`agent_display_name` is the persona (`Laura` for the orchestrator,
-`Stitch`, `Busy`, ...). Several agents can run at the same time, so
-group `activity` events by `agent` rather than assuming one at a time.
-Events never include tool arguments or tool output.
-
-### Example stream
-
-```text
-event: activity
-data: {"stage": "planning", "agent": "orchestrator", "agent_display_name": "Laura", "message": "Reading your request and deciding who should handle it"}
-
-event: activity
-data: {"stage": "delegating", "agent": "operations_agent", "agent_display_name": "Busy", "message": "Handing this to Busy", "task": "List the open onboarding tasks"}
-
-event: activity
-data: {"stage": "tool_started", "agent": "operations_agent", "agent_display_name": "Busy", "message": "Busy: Reviewing open tasks", "tool": "tasks.list_open_tasks"}
-
-event: activity
-data: {"stage": "tool_finished", "agent": "operations_agent", "agent_display_name": "Busy", "message": "Busy: Reviewing open tasks - done", "tool": "tasks.list_open_tasks", "success": true, "duration_ms": 41.2}
-
-event: activity
-data: {"stage": "agent_finished", "agent": "operations_agent", "agent_display_name": "Busy", "message": "Busy finished"}
-
-event: activity
-data: {"stage": "reviewing", "agent": "orchestrator", "agent_display_name": "Laura", "message": "Reviewing the results"}
-
-event: text_delta
-data: {"text": "Two onboarding"}
-
-event: text_delta
-data: {"text": " tasks are still open."}
-
-event: result
-data: {"request_id": "uuid", "summary": "Two onboarding tasks are still open.", "agent_results": [...], "pending_confirmations": [], "clarifying_question": null}
-```
-
-### Consuming it
-
-Browser `EventSource` only supports `GET`, so read the `POST` response
-body as a stream (or use a library such as `@microsoft/fetch-event-source`):
-
-```js
-const res = await fetch("/api/v1/chat", {
-  method: "POST",
-  headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-  body: JSON.stringify({ message }),
-});
-if (!res.ok) throw await res.json(); // 400/401/422 arrive as normal JSON, before any stream
-
-const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-let buffer = "";
-for (;;) {
-  const { value, done } = await reader.read();
-  if (done) break;
-  buffer += value;
-  let end;
-  while ((end = buffer.indexOf("\n\n")) !== -1) {
-    const block = buffer.slice(0, end);
-    buffer = buffer.slice(end + 2);
-    const event = /^event: (.*)$/m.exec(block)?.[1] ?? "message";
-    const data = /^data: (.*)$/m.exec(block)?.[1];
-    if (data === undefined) continue; // ": ping" keep-alive
-    const payload = JSON.parse(data);
-    if (event === "activity") showActivity(payload);
-    else if (event === "text_delta") appendSummary(payload.text);
-    else if (event === "text_reset") clearSummary();
-    else if (event === "result") showFinalResponse(payload); // ChatResponse
-    else if (event === "error") showError(payload);
-  }
-}
-```
-
-If the client disconnects, the turn is cancelled server-side.
-
-### Final result (`result` event data)
-
-| Field | Type | Description |
-|---|---|---|
-| `request_id` | string | Id for this turn (also stamped on every tool call log) |
-| `summary` | string | The Chief of Staff's plain-language report back to the user |
-| `agent_results` | `AgentResult[]` | One entry per agent that was delegated to (empty if the orchestrator only asked a clarifying question) |
-| `pending_confirmations` | `PendingConfirmation[]` | Always `[]` today - no registered tool requires confirmation, so every tool call an agent decides to make executes immediately. Reserved for a future tool marked `requiresConfirmation` |
-| `clarifying_question` | string \| null | Set (and `agent_results` empty) if the orchestrator needs more info before acting |
-
-**`AgentResult`**
-
-| Field | Type | Description |
-|---|---|---|
-| `agent_name` | string | Which specialized agent ran (see [Agents](#get-apiv1agents)) |
-| `summary` | string | That agent's own plain-language summary of what it did |
-| `tool_calls` | `ToolCallLog[]` | Every tool call this agent made (see below) |
-| `data` | any[] | Raw result payload returned by each tool call, in order |
-| `pending_confirmations` | `PendingConfirmation[]` | This agent's own pending confirmations (always `[]` today - see note above) |
-
-**`ToolCallLog`**
-
-| Field | Type | Description |
-|---|---|---|
-| `tool_name` | string | e.g. `"tasks.create_task"` |
-| `organization_id` | string | |
-| `agent_name` | string | Which agent invoked it |
-| `request_id` | string | |
-| `input` | object | Arguments the LLM passed (pre-validation) |
-| `success` | boolean | |
-| `duration_ms` | number | |
-| `timestamp` | string (ISO 8601) | |
-
-**`PendingConfirmation`**
-
-| Field | Type | Description |
-|---|---|---|
-| `tool_name` | string | e.g. `"email.send_message"` |
-| `agent_name` | string | Which agent wanted to call it |
-| `args` | object | The arguments it wanted to call it with |
-| `message` | string | Human-readable confirmation prompt to show the user |
-
-### Example response (multi-agent fan-out)
-
-```json
-{
-  "request_id": "c4971dd8-95fe-4dc6-afff-a27f0b71c613",
-  "summary": "Recorded the closed deal with Acme Corp ($12,000), created an onboarding task for the ops team, and drafted a welcome email for your review.",
-  "agent_results": [
-    {
-      "agent_name": "sales_agent",
-      "summary": "Recorded the closed deal with Acme Corp worth $12,000 at the 'won' stage.",
-      "tool_calls": [
-        {
-          "tool_name": "crm.create_deal",
-          "organization_id": "org-123",
-          "agent_name": "sales_agent",
-          "request_id": "c4971dd8-95fe-4dc6-afff-a27f0b71c613",
-          "input": { "name": "Acme Corp", "value": 12000, "stage": "won" },
-          "success": true,
-          "duration_ms": 0.05,
-          "timestamp": "2026-08-20T04:21:35.247079+00:00"
-        }
-      ],
-      "data": [{ "name": "Acme Corp", "value": 12000.0, "stage": "won", "id": "deal-2", "organization_id": "org-123" }],
-      "pending_confirmations": []
-    },
-    {
-      "agent_name": "operations_agent",
-      "summary": "Created an onboarding task for Acme Corp.",
-      "tool_calls": [
-        {
-          "tool_name": "tasks.create_task",
-          "organization_id": "org-123",
-          "agent_name": "operations_agent",
-          "request_id": "c4971dd8-95fe-4dc6-afff-a27f0b71c613",
-          "input": { "title": "Onboarding: Acme Corp", "description": "Set up account, configure access." },
-          "success": true,
-          "duration_ms": 0.02,
-          "timestamp": "2026-08-20T04:21:35.495008+00:00"
-        }
-      ],
-      "data": [{ "title": "Onboarding: Acme Corp", "id": "task-3", "status": "open", "organization_id": "org-123" }],
-      "pending_confirmations": []
-    }
-  ],
-  "pending_confirmations": [],
-  "clarifying_question": null
-}
-```
-
-### No confirmation gate
-
-Every registered tool - including `email.send_message` - executes as soon
-as an agent decides to call it, in the same request. Nothing in the
-current tool registry is marked `requiresConfirmation`, so
-`pending_confirmations` is always `[]`; there's no second round-trip to
-approve an action before it happens. The mechanism still exists in the
-tool framework (`AgentTool.requires_confirmation`) for a future tool that
-needs it, but no tool uses it today.
-
-### Clarifying questions
-
-If the message is ambiguous in a way that would change the outcome, the
-orchestrator asks instead of guessing - `agent_results` stays empty and
-`clarifying_question` is set (it's also echoed into `summary`):
-
-```json
-{
-  "request_id": "req-10",
-  "summary": "Which customer's deal do you mean - Acme Corp or Beta LLC?",
-  "agent_results": [],
-  "pending_confirmations": [],
-  "clarifying_question": "Which customer's deal do you mean - Acme Corp or Beta LLC?"
-}
-```
-
-### Errors
-
-| Status | When |
-|---|---|
-| `401` | `Authorization` header missing, malformed, or the token is invalid/expired/not `HS256` |
-| `400` | `allowed_agents` contains an unknown agent name |
-| `503` | `OPENAI_API_KEY` or `JWT_ACCESS_SECRET` is not configured |
-| `422` | Request body fails validation (e.g. missing `message`), or a file is empty, damaged, password-protected, or has no readable text |
-| `400` | More than 5 files, or a malformed multipart body |
-| `411` | A file upload without a `Content-Length` header |
-| `413` | The upload is over 20 MB |
-| `415` | A file is not a supported type |
-
-These are ordinary JSON responses, returned before the stream starts.
-Once the stream has started (`200`), a failure arrives as an `error`
-event instead (`503` when the model is unavailable or not configured,
-`500` for anything unexpected).
 
 ---
 
@@ -597,10 +272,9 @@ etc.) still uses the functional identifier (`sales_agent`, not `stitch`).
 ## POST `/api/v1/agents/{agent_name}/run`
 
 Runs **one** specialized agent directly with a task description you
-provide, bypassing the orchestrator's routing. Intended for
-debugging/testing a single agent in isolation - normal traffic should go
-through `POST /api/v1/chat` so the Chief of Staff can route it and produce
-a unified summary.
+provide. Intended for debugging/testing a single agent in isolation -
+organizer chat goes through Main Backend to `POST /api/v1/ai/chat`
+(see [AI_CHAT_API.md](AI_CHAT_API.md)).
 
 Requires `Authorization: Bearer <access_token>` - see **Auth** above.
 `organization_id`/`user_id` come from the token, not the body.
@@ -631,14 +305,14 @@ Same shape as one entry of `chat`'s `agent_results` (see above).
 ```json
 {
   "agent_name": "support_agent",
-  "summary": "Created a high-priority support ticket for the login issue.",
+  "summary": "Jane Doe is an active customer with two open tasks.",
   "tool_calls": [
     {
-      "tool_name": "support.create_ticket",
+      "tool_name": "crm.list_contacts",
       "organization_id": "org-123",
       "agent_name": "support_agent",
       "request_id": "8f2a...",
-      "input": { "subject": "Cannot log in", "description": "Customer reports being unable to log in.", "priority": "high" },
+      "input": { "search": "Jane" },
       "success": true,
       "duration_ms": 0.04,
       "timestamp": "2026-08-20T05:00:00Z"
@@ -703,32 +377,31 @@ Lists the full tool registry - every API/integration any agent can call
 
 All tools have `requires_confirmation: false` today.
 
+Read tools return real Main Backend data. "Proposal only" tools never change anything: they tell the agent to propose the change for the organizer to approve in Noltra.
+
 | Tool | Category | Read-only? |
 |---|---|---|
-| `crm.create_contact` | crm | |
-| `crm.update_contact` | crm | |
-| `crm.log_interaction` | crm | |
-| `crm.create_deal` | crm | |
-| `crm.update_deal_stage` | crm | |
-| `crm.list_deals` | crm | yes |
-| `crm.list_contacts` | crm | yes |
-| `tasks.create_task` | tasks | |
-| `tasks.assign_task` | tasks | |
-| `tasks.complete_task` | tasks | |
-| `tasks.list_open_tasks` | tasks | yes |
+| `crm.create_contact` | crm | proposal only |
+| `crm.update_contact` | crm | proposal only |
+| `crm.log_interaction` | crm | proposal only |
+| `crm.create_deal` | crm | proposal only |
+| `crm.update_deal_stage` | crm | proposal only |
+| `crm.list_contacts` | crm | yes - `GET /api/v1/contacts` |
+| `crm.get_contact` | crm | yes - `GET /api/v1/contacts/{id}/workspace` |
+| `crm.list_deals` | crm | yes - `GET /api/v1/crm/records?objectType=deals` |
+| `tasks.create_task` | tasks | proposal only |
+| `tasks.assign_task` | tasks | proposal only |
+| `tasks.complete_task` | tasks | proposal only |
+| `tasks.list_open_tasks` | tasks | yes - `GET /api/v1/tasks` |
 | `calendar.create_event` | calendar | |
 | `calendar.list_connections` | calendar | yes |
 | `calendar.set_default` | calendar | |
 | `calendar.list_events` | calendar | yes |
 | `calendar.get_event` | calendar | yes |
 | `calendar.update_event` | calendar | |
-| `calendar.find_availability` | calendar | yes |
-| `reminders.schedule_reminder` | reminders | |
-| `support.create_ticket` | support | |
-| `support.update_ticket_status` | support | |
-| `support.list_tickets` | support | yes |
-| `email.draft_message` | email | |
-| `email.send_message` | email | |
+| `calendar.find_availability` | calendar | yes - `GET /api/v1/ai-internal/.../calendar/availability` |
+| `email.draft_message` | email | proposal only |
+| `email.send_message` | email | proposal only |
 | `meta.get_connection` | meta | yes |
 | `meta.get_page_posts` | meta | yes |
 | `meta.get_page_insights` | meta | yes |
@@ -752,8 +425,8 @@ GET /api/v1/tools/agent/strategy_agent
 [
   { "name": "crm.list_deals", "category": "crm", "read_only": true, "requires_confirmation": false, "...": "..." },
   { "name": "crm.list_contacts", "category": "crm", "read_only": true, "requires_confirmation": false, "...": "..." },
-  { "name": "tasks.list_open_tasks", "category": "tasks", "read_only": true, "requires_confirmation": false, "...": "..." },
-  { "name": "support.list_tickets", "category": "support", "read_only": true, "requires_confirmation": false, "...": "..." }
+  { "name": "crm.get_contact", "category": "crm", "read_only": true, "requires_confirmation": false, "...": "..." },
+  { "name": "tasks.list_open_tasks", "category": "tasks", "read_only": true, "requires_confirmation": false, "...": "..." }
 ]
 ```
 
@@ -833,55 +506,6 @@ ROI/automation metrics (build instructions §9).
 
 ---
 
-## GET `/api/v1/briefing/{organization_id}`
-
-Generates the daily executive briefing (build instructions §8) by running
-the **strategy_agent** in read-only briefing mode over recent activity.
-In production, a scheduled job would call this once per organization each
-morning.
-
-**Query params:** `hours` (int, default `24`, 1-720) - lookback window.
-
-**Response `200`** - `DailyBriefingOut`
-
-| Field | Type | Description |
-|---|---|---|
-| `organization_id` | string | |
-| `date` | string (ISO date) | |
-| `summary` | string | One or two sentence executive summary |
-| `highlights` | `{category, text}[]` | What happened |
-| `recommendations` | `{text, related_entity?}[]` | 2-4 concrete next actions |
-| `metrics` | `{label, value}[]` | Agent runs, tool calls, open tasks, open tickets, active deals |
-
-```json
-{
-  "organization_id": "org-123",
-  "date": "2026-08-20",
-  "summary": "In the last 24 hours, a deal with Acme Corp was closed and an onboarding task was created. One open task and no unresolved tickets remain.",
-  "highlights": [
-    { "category": "Sales", "text": "Closed a deal with Acme Corp worth $12,000." },
-    { "category": "Operations", "text": "Created an onboarding task for Acme Corp." }
-  ],
-  "recommendations": [
-    { "text": "Review the onboarding task for Acme Corp to ensure all steps are covered." },
-    { "text": "Follow up with the sales team on any related upsell opportunities." }
-  ],
-  "metrics": [
-    { "label": "Agent runs", "value": 2 },
-    { "label": "Tool calls", "value": 2 },
-    { "label": "Open tasks", "value": 1 },
-    { "label": "Open tickets", "value": 0 },
-    { "label": "Active deals", "value": 0 }
-  ]
-}
-```
-
-If `OPENAI_API_KEY` is not configured (or the LLM call fails), this
-endpoint still returns `200` with a deterministic, data-only briefing
-(no narrative summary) instead of erroring - it never blocks the UI.
-
----
-
 ## Meta (Facebook/Instagram) tools
 
 Like every other integration, Meta is a **tool module**
@@ -908,8 +532,8 @@ plus optional filters mirroring the backend's query params: `date` (or
 `metrics`/`period`.
 
 **Auth:** these tools need the *caller's own* JWT, which they get from
-`RequestContext.access_token`. Since `POST /api/v1/chat` and
-`POST /api/v1/agents/{agent_name}/run` both require a valid bearer token
+`RequestContext.access_token`. Since `POST /api/v1/agents/{agent_name}/run`
+requires a valid bearer token
 (see **Auth** at the top of this doc), every request reaching a tool
 already carries one. The tool still checks defensively and returns a
 normal tool failure - "No authenticated Meta session for this request..."
@@ -946,9 +570,13 @@ than raising.
   registry level (not just prompt-level).
 - **Max tool-call cap** - 6 tool calls per agent run by default
   (`MAX_TOOL_CALLS_PER_AGENT_RUN`).
-- **Multi-tenant isolation** - every tool call requires `organization_id`
-  and the mock data store filters strictly by it (see
-  `tests/test_noltra_ai.py::test_tenant_isolation`).
+- **Real data only** - every read tool calls Main Backend (public routes with
+  the signed-in user's token, or `/ai-internal` routes with the service
+  secret and that user's id), so Main Backend applies organization scope and
+  permissions. The AI service keeps no copy of business data.
+- **No direct writes** - CRM, task and email changes are proposals; their
+  tools never report success, so an agent cannot claim something was created
+  or sent. A change only happens when the organizer approves it in Noltra.
 - **Input validation** - every tool's arguments are validated against a
   strict Pydantic schema (`extra="forbid"`) before execution.
 - **Full audit logging** - every tool call, success or failure, is logged

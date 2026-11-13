@@ -11,7 +11,6 @@ from src.chat_turn import HistoryLoader
 from src.idempotency import ResponseCache
 from src.llm import LLMClient
 from src.memory import MemoryStore
-from src.orchestrator import Orchestrator
 from src.tools.registry import ToolRegistry
 
 from .state import AppState
@@ -52,10 +51,6 @@ def get_registry(request: Request) -> ToolRegistry:
 
 def get_memory(request: Request) -> MemoryStore:
     return get_state(request).memory
-
-
-def get_orchestrator(request: Request) -> Orchestrator:
-    return get_state(request).orchestrator
 
 
 def get_runner(request: Request) -> AgentRunner:

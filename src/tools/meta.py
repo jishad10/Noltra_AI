@@ -9,7 +9,6 @@ from src.config import settings
 
 from ..types import ToolContext, ToolResult
 from .base import AgentTool
-from .store import MockDataStore
 
 
 class _Strict(BaseModel):
@@ -102,7 +101,7 @@ def _backend_get(path: str, token: str, params: dict[str, Any]) -> Any:
     return body
 
 
-def build_tools(store: MockDataStore) -> list[AgentTool]:
+def build_tools() -> list[AgentTool]:
     def get_connection(args: dict, ctx: ToolContext) -> ToolResult:
         token = _require_token(ctx)
         data = _backend_get("/api/v1/meta/connection", token, {})

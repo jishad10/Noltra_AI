@@ -28,7 +28,7 @@ router = APIRouter(prefix="/api/v1", tags=["recordings"])
     summary="Analyze a call or meeting recording transcript",
     description=(
         "Send a phone call or Zoom/meeting transcript for the AI Chief of Staff to analyze. "
-        "Unlike POST /api/v1/chat, this endpoint never executes anything - it returns a "
+        "This endpoint never executes anything - it returns a "
         "proposed list of tasks (each tied to one real registered tool, with a body already "
         "validated against that tool's schema and ready to POST), plus sentiment analysis, "
         "customer intelligence, and pattern detection scored out of 100.\n\n"

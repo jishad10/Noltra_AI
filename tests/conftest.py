@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import time
 
+import httpx
 import jwt
 import pytest
 
@@ -27,6 +28,42 @@ def _agent_catalog_store_path(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "chat_idempotency_db_path", str(tmp_path / "chat_idempotency.sqlite3"))
 
 
+class FakeMainBackend:
+    """Stands in for Main Backend in tests. Agent tools read real data over HTTP
+    (src/tools/backend.py); a test registers the responses it needs with `on()`.
+    Any other request fails the test - tests must never reach a live service."""
+
+    BASE = "https://main.test"
+
+    def __init__(self) -> None:
+        self.routes: dict[str, tuple[int, object]] = {}
+        self.calls: list[dict] = []
+        self.unexpected: list[str] = []
+
+    def on(self, path: str, body: object, status: int = 200) -> None:
+        self.routes[path] = (status, body)
+
+    def get(self, url: str, headers=None, params=None, timeout=None):
+        path = url[len(self.BASE):] if url.startswith(self.BASE) else url
+        self.calls.append({"path": path, "params": dict(params or {}), "headers": dict(headers or {})})
+        if path not in self.routes:
+            self.unexpected.append(path)
+            raise httpx.ConnectError(f"blocked unexpected request to {path}")
+        status, body = self.routes[path]
+        return httpx.Response(status, json=body, request=httpx.Request("GET", url))
+
+
+@pytest.fixture(autouse=True)
+def main_backend(monkeypatch):
+    from src.tools import backend
+
+    fake = FakeMainBackend()
+    monkeypatch.setattr(settings, "backend_api_url", FakeMainBackend.BASE)
+    monkeypatch.setattr(backend.httpx, "get", fake.get)
+    yield fake
+    assert not fake.unexpected, f"tests must not reach a live service: {fake.unexpected}"
+
+
 def make_token(
     user_id: str = "user-1",
     organization_id: str = "org-1",
@@ -44,7 +81,7 @@ def auth_headers(**kwargs) -> dict[str, str]:
 
 
 def sse_events(body: str) -> list[tuple[str, dict]]:
-    """Parse a /api/v1/chat Server-Sent Events body into (event, data) pairs, skipping keep-alives."""
+    """Parse a /api/v1/ai/chat Server-Sent Events body into (event, data) pairs, skipping keep-alives."""
     events = []
     for block in body.strip().split("\n\n"):
         fields = dict(line.split(": ", 1) for line in block.splitlines() if not line.startswith(":"))
@@ -53,8 +90,3 @@ def sse_events(body: str) -> list[tuple[str, dict]]:
     return events
 
 
-def chat_result(body: str) -> dict:
-    """The final ChatResponse carried by the last `result` event of a /api/v1/chat stream."""
-    event, data = sse_events(body)[-1]
-    assert event == "result", (event, data)
-    return data

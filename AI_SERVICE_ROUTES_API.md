@@ -14,7 +14,7 @@ This file contains only routes exposed by this repository under `app/routers`.
 
 | Route group | Required header |
 | --- | --- |
-| `/api/v1/chat`, `/api/v1/agents/{agent_name}/run`, `/api/v1/recordings/analyze` | `Authorization: Bearer <access-token>` |
+| `/api/v1/agents/{agent_name}/run`, `/api/v1/recordings/analyze` | `Authorization: Bearer <access-token>` |
 | `/api/v1/ai/*` | `x-ai-actions-secret: <AI_ACTIONS_SHARED_SECRET>` |
 | Health, agent list, tools, memory, briefing | No route-level authentication in this service |
 
@@ -37,60 +37,7 @@ This file contains only routes exposed by this repository under `app/routers`.
 
 ## Chat
 
-### `POST /api/v1/chat`
-
-**This route is read-only.** Agents may look things up but cannot create, update, or
-send anything - every mutating tool is withheld from the model *and* refused if called
-anyway. A Task or Meeting is only ever created by an OWNER/ADMIN approving a stored
-action proposal, so no chat message can bypass that approval. Asking chat to "create a
-task" therefore returns an explanation, not a task.
-
-To attach PDF, DOCX, or image files, send `multipart/form-data` with the same fields
-plus `files` - see API_REFERENCE.md.
-
-```json
-// request
-{
-  "message": "What onboarding work is still open?",
-  "agent": "Laura",
-  "allowed_agents": ["operations_agent"]
-}
-
-// final `result` event data (the response is streamed as Server-Sent Events -
-// see API_REFERENCE.md for the `activity`, `text_delta`, `text_reset`, and `error` events)
-{
-  "request_id": "uuid",
-  "summary": "Two onboarding tasks are still open.",
-  "agent_results": [
-    {
-      "agent_name": "operations_agent",
-      "summary": "Two onboarding tasks are still open.",
-      "tool_calls": [
-        {
-          "tool_name": "tasks.list_open_tasks",
-          "organization_id": "org-id",
-          "agent_name": "operations_agent",
-          "request_id": "uuid",
-          "input": {},
-          "success": true,
-          "duration_ms": 1.2,
-          "timestamp": "2026-09-09T10:00:00+00:00"
-        }
-      ],
-      "data": [],
-      "pending_confirmations": []
-    }
-  ],
-  "pending_confirmations": [],
-  "clarifying_question": null
-}
-```
-
-| Field | Type | Required |
-| --- | --- | --- |
-| `message` | string | Yes |
-| `agent` | string/null | No. `Laura`/`orchestrator`, a stable agent id, or persona name. |
-| `allowed_agents` | string array/null | No. Restricts the eligible specialist agents. |
+The one chat API is `POST /api/v1/ai/chat` (JSON or Server-Sent Events, with optional files). See [AI_CHAT_API.md](AI_CHAT_API.md). `POST /api/v1/chat` and `POST /api/v1/ai/chief-of-staff/reply` were removed.
 
 ---
 
@@ -114,7 +61,7 @@ plus `files` - see API_REFERENCE.md.
 
 ### `POST /api/v1/agents/{agent_name}/run`
 
-Read-only, for the same reason as `POST /api/v1/chat` above: closing that route alone
+Read-only: closing one route alone
 would achieve nothing while this one can still run the same tools.
 
 ```json
@@ -193,25 +140,6 @@ shape this route still returns has been converted there to `actions`/camelCase).
 | `source` | `call` \| `zoom` \| `meeting` | Yes |
 | `participants` | string array/null | No |
 | `occurred_at` | ISO-8601 string/null | No |
-
----
-
-## Briefing
-
-### `GET /api/v1/briefing/{organization_id}?hours=24`
-
-`hours` must be from `1` to `720`; default is `24`.
-
-```json
-{
-  "organization_id": "org-1",
-  "date": "2026-09-09",
-  "summary": "Noltra recorded 4 agent run(s) in the last 24 hours.",
-  "highlights": [{ "category": "sales_agent", "text": "Pipeline review completed." }],
-  "recommendations": [{ "text": "Review 2 open support ticket(s)." }],
-  "metrics": [{ "label": "Open tasks", "value": 6 }]
-}
-```
 
 ---
 
@@ -505,30 +433,6 @@ in this MVP and simply acknowledges receipt.
 // response
 { "received": true, "requestId": "source-zoom_meeting-meeting-1", "actionId": "source-zoom_meeting-meeting-1-task-001" }
 ```
-
-### `POST /api/v1/ai/chief-of-staff/reply`
-
-```json
-// request
-{
-  "organizationId": "org-1",
-  "messageId": "message-1",
-  "responseId": "chat-message-1-response",
-  "runId": "chat-message-1",
-  "historyLimit": 30
-}
-
-// response
-{
-  "response_id": "chat-message-1-response",
-  "run_id": "chat-message-1",
-  "content": "Here are the priorities that need your attention today.",
-  "agent": { "id": "strategy-agent", "name": "Strategy Agent" },
-  "backend_result": {}
-}
-```
-
-`historyLimit`: `1`–`100`, default `30`.
 
 ### `POST /api/v1/ai/briefings/generate`
 

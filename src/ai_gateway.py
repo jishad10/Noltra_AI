@@ -70,26 +70,6 @@ class BackendAIGateway:
             raise AIGatewayError("Could not reach the backend AI gateway.") from exc
         return self._unwrap(response)
 
-    async def message_context(self, organization_id: str, message_id: str, history_limit: int = 30) -> dict[str, Any]:
-        """Read the bounded conversation supplied by the backend for one user message."""
-        data = await self._request(
-            "GET",
-            f"/api/v1/ai-messages/context/{message_id}",
-            organization_id=organization_id,
-            params={"organizationId": organization_id, "historyLimit": history_limit},
-        )
-        if not isinstance(data, dict):
-            raise AIGatewayError("Backend returned an invalid message context.")
-        return data
-
-    async def store_message_response(self, organization_id: str, response: dict[str, Any]) -> dict[str, Any]:
-        data = await self._request("POST", "/api/v1/ai-messages/responses", organization_id=organization_id, body=response)
-        return data if isinstance(data, dict) else {"result": data}
-
-    async def report_agent_run(self, organization_id: str, event: dict[str, Any]) -> dict[str, Any]:
-        data = await self._request("POST", "/api/v1/agent-runs/events", organization_id=organization_id, body=event)
-        return data if isinstance(data, dict) else {"result": data}
-
     async def report_job_event(self, organization_id: str, job_id: str, event: dict[str, Any]) -> dict[str, Any]:
         data = await self._request(
             "POST",

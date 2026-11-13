@@ -1,4 +1,4 @@
-"""Progress events for a streamed chat turn (POST /api/v1/chat).
+"""Progress events for a streamed chat turn (POST /api/v1/ai/chat).
 
 The orchestrator and agents report what they are doing through an EventSink so a
 client can show it while the turn runs. Events never carry tool arguments or tool
@@ -29,6 +29,7 @@ _TOOL_LABELS = {
     "crm.update_deal_stage": "Moving a deal to a new stage",
     "crm.list_deals": "Reviewing the deal pipeline",
     "crm.list_contacts": "Looking through contacts",
+    "crm.get_contact": "Opening a contact's record",
     "email.draft_message": "Drafting an email",
     "email.send_message": "Sending an email",
     "meta.get_connection": "Checking the Facebook/Instagram connection",
@@ -37,10 +38,6 @@ _TOOL_LABELS = {
     "meta.get_page_overview": "Pulling the page overview",
     "meta.get_post_comments": "Reading post comments",
     "meta.get_page_messages": "Reading page messages",
-    "reminders.schedule_reminder": "Scheduling a reminder",
-    "support.create_ticket": "Creating a support ticket",
-    "support.update_ticket_status": "Updating a support ticket",
-    "support.list_tickets": "Reviewing support tickets",
     "tasks.create_task": "Creating a task",
     "tasks.assign_task": "Assigning a task",
     "tasks.complete_task": "Completing a task",

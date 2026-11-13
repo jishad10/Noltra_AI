@@ -28,12 +28,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from .action_payloads import clean_local_date, find_emails, human_date, human_time
+from .chat_crm import CRM_LOOKUP_TOOLS, CRM_TOOL_SPECS, CrmFacts, execute_crm_lookup
 from .backend_context import (
     BackendContextClient,
     BackendContextError,
@@ -50,7 +52,18 @@ SEARCH_CUSTOMERS = "search_customers"
 GET_CUSTOMER = "get_customer_context"
 GET_AVAILABILITY = "get_calendar_availability"
 LIST_EVENTS = "list_calendar_events"
-LOOKUP_TOOLS = frozenset({SEARCH_CUSTOMERS, GET_CUSTOMER, GET_AVAILABILITY, LIST_EVENTS})
+LOOKUP_TOOLS = frozenset({SEARCH_CUSTOMERS, GET_CUSTOMER, GET_AVAILABILITY, LIST_EVENTS, *CRM_LOOKUP_TOOLS})
+
+# Plain-language progress labels for a streamed turn. Never tool arguments or results.
+LOOKUP_LABELS = {
+    SEARCH_CUSTOMERS: "Searching your customers",
+    GET_CUSTOMER: "Opening the customer's record",
+    GET_AVAILABILITY: "Checking your free time",
+    LIST_EVENTS: "Looking through your calendar",
+    "list_crm_objects": "Checking your connected CRM",
+    "get_crm_fields": "Reading the CRM fields",
+    "find_crm_records": "Finding the CRM record",
+}
 
 # Ids of questions this module asks. A pending draft carrying one of them is how
 # a later turn knows the organizer was offered CRM matches or warned of a clash.
@@ -65,6 +78,8 @@ _MAX_RESULT_CHARS = 8_000
 _MAX_AVAILABILITY_DAYS = 14
 _MAX_EVENT_DAYS = 31
 _DEFAULT_DURATION = 30
+_MAX_SEARCHES = 8
+_MAX_MENTIONS = 5
 
 
 @dataclass(frozen=True)
@@ -165,6 +180,7 @@ LOOKUP_TOOL_SPECS: list[dict[str, Any]] = [
             "parameters": {"type": "object", "properties": {"from_date": _DATE, "to_date": _DATE}, "required": ["from_date", "to_date"]},
         },
     },
+    *CRM_TOOL_SPECS,
 ]
 
 
@@ -189,6 +205,8 @@ class LookupSession:
 
     async def execute(self, name: str, args: Any) -> str:
         args = args if isinstance(args, dict) else {}
+        if name in CRM_LOOKUP_TOOLS:
+            return await execute_crm_lookup(self.scope, name, args)
         try:
             return _dump(await self._execute(name, args))
         except BackendContextError as exc:
@@ -284,6 +302,8 @@ class Prefetched:
     # Events overlapping `checked_start`; None when the check did not run.
     conflicts: list[BusyEvent] | None = None
     checked_start: str | None = None
+    # Schema and record of a proposed CRM update; None when not checked.
+    crm: CrmFacts | None = None
 
 
 async def _search(scope: LookupScope, name: str) -> CustomerMatches | None:
@@ -330,7 +350,7 @@ async def prefetch(
     starts_at: datetime | None,
     duration: int,
 ) -> Prefetched:
-    names = list(dict.fromkeys(names))[:5]
+    names = list(dict.fromkeys(n for n in names if n.strip()))[:_MAX_SEARCHES]
     duration = duration if 1 <= duration <= 1_440 else _DEFAULT_DURATION
     check_clash = starts_at is not None and starts_at > scope.now
     want_slots = local_date is not None and (local_time is None or check_clash)
@@ -366,7 +386,6 @@ def _q(id: str, field_name: str, question: str, input_type: str, options: list[d
 
 def customer_question(name: str, slug: str, matches: CustomerMatches) -> dict[str, Any]:
     """Ask the organizer to confirm a CRM match - also when there is just one."""
-    with_email = [c for c in matches.candidates if c.email]
     if not matches.candidates:
         return _q(f"invitee-email-{slug}", "invitees", f"I couldn't find {name} in your CRM. What email address should be used to invite them?", "email")
     if len(matches.candidates) == 1:
@@ -454,3 +473,104 @@ def offered_crm_matches(draft: dict[str, Any] | None) -> bool:
 
 def warned_of_conflict(draft: dict[str, Any] | None) -> bool:
     return bool(draft) and any(isinstance(q, dict) and q.get("id") == CONFLICT_QUESTION_ID for q in draft.get("questions") or [])
+
+
+# ---------------------------------------------------------------------------
+# Customers mentioned in any request (task, meeting, or plain question)
+# ---------------------------------------------------------------------------
+
+CUSTOMER_QUESTION_PREFIX = "customer-crm-"
+
+
+def search_key(value: str) -> str:
+    """What to search for a confirmation the model echoed back: the email in it,
+    else the name before " (details)"."""
+    emails = find_emails(value)
+    return emails[0] if emails else value.split(" (")[0].strip()
+
+
+@dataclass
+class CustomerOutcome:
+    questions: list[dict[str, Any]] = field(default_factory=list)  # confirmations still needed
+    resolved: list[CustomerCandidate] = field(default_factory=list)  # confirmed by the organizer
+    not_found: list[str] = field(default_factory=list)  # searched, no CRM match
+
+
+def customer_confirm_question(name: str, slug: str, matches: CustomerMatches) -> dict[str, Any]:
+    """Confirm which CRM record the organizer means - also when there is only one."""
+    def value(c: CustomerCandidate) -> str:
+        return c.email or c.describe()[:200]
+
+    if len(matches.candidates) == 1:
+        only = matches.candidates[0]
+        return _q(
+            f"{CUSTOMER_QUESTION_PREFIX}{slug}",
+            "customer",
+            f"I found {only.describe()} in your CRM. Is this the {name} you mean?",
+            "choice",
+            [{"label": f"Yes, {only.name}"[:200], "value": value(only)}, {"label": "No, someone else", "value": NONE_OF_THESE}],
+        )
+    shown = matches.candidates[:_MAX_CHOICES]
+    lines = "; ".join(f"{i}) {c.describe()}" for i, c in enumerate(shown, start=1))
+    text = f'I found {matches.total} matches for "{name}" in your CRM: {lines}.'
+    if (more := matches.total - len(shown)) > 0:
+        text += f" There are {more} more; tell me the company or email to narrow it down."
+    text += " Which one do you mean?"
+    options = [{"label": c.describe()[:200], "value": value(c)} for c in shown]
+    options.append({"label": "None of these", "value": NONE_OF_THESE})
+    return _q(f"{CUSTOMER_QUESTION_PREFIX}{slug}", "customer", text, "choice", options)
+
+
+def _is_confirmation_of(candidate: CustomerCandidate, value: str, candidates: list[CustomerCandidate]) -> bool:
+    text = value.strip().lower()
+    if candidate.email and candidate.email in find_emails(text):
+        return True
+    if candidate.describe().lower() == text:
+        return True
+    same_name = [c for c in candidates if c.name.lower() == text]
+    return len(same_name) == 1 and same_name[0] is candidate
+
+
+def resolve_customers(
+    *,
+    mentions: list[str],
+    confirmed: list[str],
+    declined: list[str],
+    customers: dict[str, CustomerMatches],
+    offered_text: str,
+    attached_text: str,
+) -> CustomerOutcome:
+    """Decide, from this turn's CRM searches, what to do about each customer.
+
+    A customer counts as confirmed only when the model says the organizer
+    confirmed it *and* that exact record (its `describe()` text) was shown to the
+    organizer earlier - in one of Laura's replies or a pending draft question. A
+    customer already attached to the draft is not asked about again. "None of
+    these" is honoured only for a name whose matches were actually offered."""
+    outcome = CustomerOutcome()
+    done: set[str] = set()
+    for value in confirmed[:_MAX_MENTIONS]:
+        matches = customers.get(search_key(value).lower())
+        for candidate in matches.candidates if matches else []:
+            if candidate.id not in done and candidate.describe() in offered_text and _is_confirmation_of(candidate, value, matches.candidates):  # type: ignore[union-attr]
+                outcome.resolved.append(candidate)
+                done.add(candidate.id)
+
+    declined_names = {name.lower() for name in declined}
+    slugs: set[str] = set()
+    for name in mentions[:_MAX_MENTIONS]:
+        matches = customers.get(name.lower())
+        if matches is None:
+            continue  # not searched or the search failed: claim nothing
+        if any(c.id in done or c.describe() in attached_text for c in matches.candidates):
+            continue
+        if name.lower() in declined_names and any(c.describe() in offered_text for c in matches.candidates):
+            continue
+        if not matches.candidates:
+            outcome.not_found.append(name)
+            continue
+        slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:60] or "customer"
+        slug = slug if slug not in slugs else f"{slug}-{len(slugs) + 1}"
+        slugs.add(slug)
+        outcome.questions.append(customer_confirm_question(name, slug, matches))
+    return outcome

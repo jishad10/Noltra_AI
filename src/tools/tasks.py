@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..types import ToolContext, ToolResult
+from .backend import proposal_only, user_get
 from .base import AgentTool
-from .store import MockDataStore
 
 
 class _Strict(BaseModel):
@@ -27,34 +29,29 @@ class CompleteTaskInput(_Strict):
 
 
 class ListOpenTasksInput(_Strict):
-    pass
+    search: str | None = Field(default=None, description="Text to search in task titles")
+    status_group: Literal["PENDING", "IN_PROGRESS", "OVERDUE"] = Field(default="PENDING", description="Which open tasks to list")
+    contact_id: str | None = Field(default=None, description="Only tasks linked to this Noltra contact id")
+    page: int = Field(default=1, ge=1)
+    limit: int = Field(default=20, ge=1, le=100)
 
 
-def build_tools(store: MockDataStore) -> list[AgentTool]:
-    def create_task(args: dict, ctx: ToolContext) -> ToolResult:
-        row = {**args, "id": store.next_id("task"), "status": "open", "organization_id": ctx.organization_id}
-        store.add("tasks", row)
-        return ToolResult(True, row, display_message=f"Created task: {args['title']}.")
-
-    def assign_task(args: dict, ctx: ToolContext) -> ToolResult:
-        row = store.update("tasks", ctx, args["id"], {"assignee": args["assignee"]})
-        if not row:
-            return ToolResult(False, error=f"Task {args['id']} not found.")
-        return ToolResult(True, row, display_message=f"Assigned task {args['id']} to {args['assignee']}.")
-
-    def complete_task(args: dict, ctx: ToolContext) -> ToolResult:
-        row = store.update("tasks", ctx, args["id"], {"status": "completed"})
-        if not row:
-            return ToolResult(False, error=f"Task {args['id']} not found.")
-        return ToolResult(True, row, display_message=f"Completed task {args['id']}.")
-
+def build_tools() -> list[AgentTool]:
     def list_open_tasks(args: dict, ctx: ToolContext) -> ToolResult:
-        rows = [r for r in store.find("tasks", ctx) if r.get("status") != "completed"]
-        return ToolResult(True, rows, display_message=f"Found {len(rows)} open task(s).")
+        data = user_get(ctx, "/api/v1/tasks", {
+            "search": args.get("search"),
+            "statusGroup": args.get("status_group", "PENDING"),
+            "contactId": args.get("contact_id"),
+            "page": args.get("page", 1),
+            "limit": args.get("limit", 20),
+        })
+        pagination = data.get("pagination", {}) if isinstance(data, dict) and isinstance(data.get("pagination"), dict) else {}
+        total = pagination.get("total", len(data.get("items", [])) if isinstance(data, dict) else 0)
+        return ToolResult(True, data, display_message=f"Found {total} open task(s) in Noltra.")
 
     return [
-        AgentTool("tasks.create_task", "Create a new internal or work task.", "tasks", CreateTaskInput, create_task),
-        AgentTool("tasks.assign_task", "Assign an existing task to a team member.", "tasks", AssignTaskInput, assign_task),
-        AgentTool("tasks.complete_task", "Mark an existing task as completed.", "tasks", CompleteTaskInput, complete_task),
-        AgentTool("tasks.list_open_tasks", "List all open (non-completed) tasks. Read-only.", "tasks", ListOpenTasksInput, list_open_tasks, read_only=True),
+        AgentTool("tasks.create_task", "Propose a new task (requires organizer approval).", "tasks", CreateTaskInput, proposal_only("Creating a task")),
+        AgentTool("tasks.assign_task", "Propose assigning an existing task (requires organizer approval).", "tasks", AssignTaskInput, proposal_only("Assigning a task")),
+        AgentTool("tasks.complete_task", "Propose marking a task completed (requires organizer approval).", "tasks", CompleteTaskInput, proposal_only("Completing a task")),
+        AgentTool("tasks.list_open_tasks", "List the organization's real open tasks in Noltra. Read-only.", "tasks", ListOpenTasksInput, list_open_tasks, read_only=True),
     ]

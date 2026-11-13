@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.backend_context import parse_suggestions, utc_iso
 from src.config import settings
 
 from ..types import ToolContext, ToolResult
 from .base import AgentTool
-from .store import MockDataStore
+from .backend import internal_get
 
 
 class _Strict(BaseModel):
@@ -58,8 +61,9 @@ class UpdateEventInput(EventIdInput):
 
 
 class FindAvailabilityInput(_Strict):
-    date: str = Field(description="ISO 8601 date to check availability on")
-    duration_minutes: int = Field(default=30, description="Desired meeting length in minutes")
+    date: str = Field(description="YYYY-MM-DD local date to check")
+    timezone: str = Field(description="The organizer's IANA timezone, e.g. Asia/Dhaka. Ask if you don't know it.")
+    duration_minutes: int = Field(default=30, ge=15, le=240, description="Desired meeting length in minutes")
 
 
 def _require_token(ctx: ToolContext) -> str:
@@ -108,7 +112,7 @@ def _event_body(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def build_tools(store: MockDataStore) -> list[AgentTool]:
+def build_tools() -> list[AgentTool]:
     def list_connections(args: dict, ctx: ToolContext) -> ToolResult:
         data = _backend_request("get", "/api/v1/calendar/connections", _require_token(ctx))
         return ToolResult(True, data, display_message="Retrieved calendar connections.")
@@ -140,13 +144,29 @@ def build_tools(store: MockDataStore) -> list[AgentTool]:
         return ToolResult(True, data, display_message=f"Updated calendar event {args['event_id']}.")
 
     def find_availability(args: dict, ctx: ToolContext) -> ToolResult:
-        existing = [e for e in store.find("events", ctx) if e.get("start", "").startswith(args["date"])]
-        available = len(existing) == 0
-        return ToolResult(
-            True,
-            {"date": args["date"], "duration_minutes": args["duration_minutes"], "available": available, "existing_events": len(existing)},
-            display_message=f"{'Open' if available else 'Busy'} on {args['date']} ({len(existing)} existing event(s)).",
-        )
+        try:
+            day = datetime.fromisoformat(args["date"][:10]).replace(tzinfo=ZoneInfo(args["timezone"]))
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise ValueError("Give the date as YYYY-MM-DD and a valid IANA timezone.") from exc
+        start, end = max(day, datetime.now(timezone.utc)), day + timedelta(days=1)
+        if start >= end:
+            return ToolResult(True, {"date": args["date"], "freeSlots": []}, display_message=f"{args['date']} has already passed.")
+        body = internal_get(ctx, "/calendar/availability", {
+            "from": utc_iso(start),
+            "to": utc_iso(end),
+            "timezone": args["timezone"],
+            "suggestionDurationMinutes": args.get("duration_minutes", 30),
+            "bufferMinutes": settings.chat_availability_buffer_minutes,
+            "suggestionLimit": settings.chat_availability_suggestion_limit,
+        })
+        slots = parse_suggestions(body if isinstance(body, dict) else {})
+        if slots is None:
+            return ToolResult(True, {"date": args["date"], "availability": "UNAVAILABLE"},
+                              display_message="Calendar availability isn't available right now; this does not mean the organizer is free.")
+        tz = ZoneInfo(args["timezone"])
+        free = [f"{s.astimezone(tz):%H:%M}" + (f"-{e.astimezone(tz):%H:%M}" if e else "") for s, e in slots]
+        return ToolResult(True, {"date": args["date"], "timezone": args["timezone"], "freeSlots": free},
+                          display_message=f"{len(free)} free slot(s) on {args['date']}. Offer only these.")
 
     return [
         AgentTool("calendar.create_event", "Create a calendar event/meeting.", "calendar", CreateEventInput, create_event),
@@ -155,5 +175,5 @@ def build_tools(store: MockDataStore) -> list[AgentTool]:
         AgentTool("calendar.list_events", "List platform-managed calendar events. Read-only.", "calendar", ListEventsInput, list_events, read_only=True),
         AgentTool("calendar.get_event", "Get a platform-managed calendar event. Read-only.", "calendar", EventIdInput, get_event, read_only=True),
         AgentTool("calendar.update_event", "Update a platform-managed calendar event.", "calendar", UpdateEventInput, update_event),
-        AgentTool("calendar.find_availability", "Check calendar availability on a given date. Read-only.", "calendar", FindAvailabilityInput, find_availability, read_only=True),
+        AgentTool("calendar.find_availability", "Free meeting slots on a date, from the organizer's real calendar. Read-only.", "calendar", FindAvailabilityInput, find_availability, read_only=True),
     ]

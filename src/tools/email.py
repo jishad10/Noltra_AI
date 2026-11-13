@@ -2,9 +2,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..types import ToolContext, ToolResult
+from .backend import proposal_only
 from .base import AgentTool
-from .store import MockDataStore
 
 
 class _Strict(BaseModel):
@@ -23,24 +22,14 @@ class SendMessageInput(_Strict):
     body: str = Field(description="Email body")
 
 
-def build_tools(store: MockDataStore) -> list[AgentTool]:
-    def draft_message(args: dict, ctx: ToolContext) -> ToolResult:
-        row = {**args, "id": store.next_id("draft"), "status": "draft", "organization_id": ctx.organization_id}
-        store.add("email_drafts", row)
-        return ToolResult(True, row, display_message=f"Drafted an email to {args['recipient']} (not sent).")
-
-    def send_message(args: dict, ctx: ToolContext) -> ToolResult:
-        row = {**args, "id": store.next_id("email"), "status": "sent", "organization_id": ctx.organization_id}
-        store.add("email_sent", row)
-        return ToolResult(True, row, display_message=f"Sent email to {args['recipient']}.")
-
+def build_tools() -> list[AgentTool]:
     return [
-        AgentTool("email.draft_message", "Draft an email without sending it.", "email", DraftMessageInput, draft_message),
+        AgentTool("email.draft_message", "Propose an email draft (requires organizer approval; nothing is saved or sent).", "email", DraftMessageInput, proposal_only("Saving an email draft")),
         AgentTool(
             "email.send_message",
-            "Send an email to a customer or contact. Externally visible - only do this when the task explicitly instructs it.",
+            "Propose sending an email to a customer or contact (requires organizer approval; never sent directly).",
             "email",
             SendMessageInput,
-            send_message,
+            proposal_only("Sending an email"),
         ),
     ]

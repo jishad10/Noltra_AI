@@ -68,11 +68,10 @@ then invokes these service-authenticated worker endpoints:
 
 | AI worker endpoint | Writes back to the backend |
 | --- | --- |
-| `POST /api/v1/ai/chief-of-staff/reply` | AI message response and Agent Run events |
 | `POST /api/v1/ai/briefings/generate` | Nothing: returns the briefing as raw JSON for the backend to validate and persist |
-| `POST /api/v1/ai/chat` | Nothing: returns one chat turn (reply + `MESSAGE`, `CLARIFICATION`, `TASK_PROPOSAL`, or `MEETING_PROPOSAL`) as raw JSON |
+| `POST /api/v1/ai/chat` | Nothing: returns one chat turn (reply + `MESSAGE`, `CLARIFICATION`, `TASK_PROPOSAL`, `MEETING_PROPOSAL`, or `CRM_RECORD_UPDATE_PROPOSAL`) as JSON or a Server-Sent Events stream, with optional files - see [AI_CHAT_API.md](AI_CHAT_API.md) |
 
-All three require `x-ai-actions-secret` and never accept a user JWT.
+Both require `x-ai-actions-secret` and never accept a user JWT.
 `/ai/chat` receives the organizer's message, recent history, and pending drafts
 from the backend; it may read one bounded page of older history from the
 backend's `olderMessagesPath`, but it never creates a task or meeting - a

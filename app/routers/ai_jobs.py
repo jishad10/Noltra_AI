@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -10,19 +9,15 @@ from src.action_refinement import refine_action as refine_proposal_action
 from src.agent_catalog import AgentCatalogEntry, AgentCatalogError, AgentCatalogStore, fetch_and_reconcile
 from src.ai_gateway import AIGatewayError, BackendAIGateway
 from src.source_analysis import analyze_source
-from src.types import RequestContext
 
 from ..auth import require_ai_service, require_service_secret
-from ..deps import get_agent_catalog, get_analysis_cache, get_llm_client, get_orchestrator
+from ..deps import get_agent_catalog, get_analysis_cache, get_llm_client
 from ..schemas import (
     AgentEventRequest,
     AgentEventResponse,
-    AIAgentRef,
     AgentHeartbeatRequest,
     ExecutionResultRequest,
     JobEventRequest,
-    MessageReplyJobOut,
-    MessageReplyJobRequest,
     RefineActionRequest,
     RefineActionResponse,
     SourceAnalysisJobRequest,
@@ -180,111 +175,12 @@ async def record_execution_result(payload: ExecutionResultRequest) -> dict[str, 
 
 
 # ---------------------------------------------------------------------------
-# Legacy chief-of-staff routes (outside the Main Backend integration contract)
+# Backend AI gateway relays
 # ---------------------------------------------------------------------------
 
 
 def _gateway() -> BackendAIGateway:
     return BackendAIGateway()
-
-
-def _run_event(organization_id: str, run_id: str, status: str, progress: int, summary: str, *, source: dict[str, str] | None = None) -> dict[str, Any]:
-    """Build the shared-contract run lifecycle event used by chat jobs."""
-    return {
-        "organizationId": organization_id,
-        "runId": run_id,
-        "agent": {"id": "strategy-agent", "name": "Strategy Agent"},
-        "agentSpecialty": "STRATEGY",
-        "type": "CHAT" if source and source["type"] == "USER_MESSAGE" else "EXECUTIVE_BRIEFING",
-        "status": status,
-        "source": source,
-        "progress": progress,
-        "summary": summary,
-        "occurredAt": datetime.now().astimezone().isoformat(),
-        "metadata": {},
-    }
-
-
-def _message_text(context: dict[str, Any], message_id: str) -> tuple[str, str]:
-    """Accept the contract's current message object plus harmless backend shape variants."""
-    message = context.get("message") or context.get("sourceMessage")
-    if not isinstance(message, dict):
-        messages = context.get("messages") or context.get("history") or []
-        if isinstance(messages, list):
-            message = next((item for item in messages if isinstance(item, dict) and str(item.get("id") or item.get("_id")) == message_id), None)
-    if not isinstance(message, dict) or not isinstance(message.get("content"), str) or not message["content"].strip():
-        raise HTTPException(status_code=422, detail="The backend message context has no user message content.")
-    conversation = context.get("conversation")
-    conversation_id = context.get("conversationId") or message.get("conversationId")
-    if not conversation_id and isinstance(conversation, dict):
-        conversation_id = conversation.get("id") or conversation.get("_id")
-    if not isinstance(conversation_id, str) or not conversation_id:
-        raise HTTPException(status_code=422, detail="The backend message context has no conversation id.")
-    return message["content"].strip(), conversation_id
-
-
-@router.post(
-    "/ai/chief-of-staff/reply",
-    response_model=MessageReplyJobOut,
-    dependencies=[Depends(require_ai_service)],
-    summary="Generate and persist a reply for a backend-owned chat message",
-)
-async def reply_to_message(
-    payload: MessageReplyJobRequest,
-    orchestrator=Depends(get_orchestrator),
-) -> MessageReplyJobOut:
-    """The chat UI posts messages to the backend; this worker only receives IDs.
-
-    The response is written through `/ai-messages/responses`, so the backend
-    remains the conversation source of truth.  Tool use is read-only here:
-    proposed work must go through the AI Actions approval flow, not direct
-    task/calendar/provider execution.
-    """
-    gateway = _gateway()
-    run_id = payload.run_id or f"chat-{payload.message_id}"
-    response_id = payload.response_id or f"{run_id}-response"
-    try:
-        await gateway.report_agent_run(
-            payload.organization_id,
-            _run_event(payload.organization_id, run_id, "RUNNING", 10, "Reading message context.", source={"type": "USER_MESSAGE", "id": payload.message_id}),
-        )
-        context = await gateway.message_context(payload.organization_id, payload.message_id, payload.history_limit)
-        content, conversation_id = _message_text(context, payload.message_id)
-        result = await orchestrator.handle_user_input(
-            content,
-            RequestContext(payload.organization_id, "ai-service", run_id, read_only_only=True),
-        )
-        stored = await gateway.store_message_response(
-            payload.organization_id,
-            {
-                "organizationId": payload.organization_id,
-                "responseId": response_id,
-                "conversationId": conversation_id,
-                "sourceMessageId": payload.message_id,
-                "runId": run_id,
-                "agent": {"id": "strategy-agent", "name": "Strategy Agent"},
-                "content": result.summary,
-            },
-        )
-        await gateway.report_agent_run(
-            payload.organization_id,
-            _run_event(payload.organization_id, run_id, "COMPLETED", 100, "Reply stored.", source={"type": "USER_MESSAGE", "id": payload.message_id}),
-        )
-    except HTTPException:
-        raise
-    except (AIGatewayError, RuntimeError) as exc:
-        try:
-            await gateway.report_agent_run(
-                payload.organization_id,
-                _run_event(payload.organization_id, run_id, "FAILED", 100, str(exc), source={"type": "USER_MESSAGE", "id": payload.message_id}),
-            )
-        except AIGatewayError:
-            pass
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-    return MessageReplyJobOut(
-        response_id=response_id, run_id=run_id, content=result.summary,
-        agent=AIAgentRef(id="strategy-agent", name="Strategy Agent"), backend_result=stored,
-    )
 
 
 @router.post("/ai/agents/{agent_id}/heartbeat", dependencies=[Depends(require_ai_service)], summary="Forward an AI agent heartbeat to the backend")

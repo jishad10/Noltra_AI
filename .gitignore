@@ -16,4 +16,4 @@ data/
 *.pem
 node_modules
 
-.env
+config.bat

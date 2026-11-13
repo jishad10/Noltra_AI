@@ -14,5 +14,6 @@ wheels/
 # per-deployment state, not source.
 data/
 *.pem
-config.bat
 node_modules
+
+.env

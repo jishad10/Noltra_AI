@@ -239,10 +239,12 @@ class LookupSession:
                 return {"error": f"Give from_date and to_date as YYYY-MM-DD, at most {_MAX_EVENT_DAYS} days apart."}
             body = await scope.client.list_calendar_events(scope.organization_id, scope.requester_user_id, *days, limit=100)
             events = parse_events(body)
-            pagination = body.get("pagination") if isinstance(body.get("pagination"), dict) else {}
+            # Live Main Backend puts page/limit/total/pages at the top level for events.
+            pagination = body.get("pagination") if isinstance(body.get("pagination"), dict) else body
+            total = pagination.get("total")
             return {
                 "timezone": scope.timezone,
-                "total": pagination.get("total", len(events)),
+                "total": total if isinstance(total, int) else len(events),
                 "events": [
                     {"title": e.title, "start": f"{_local(e.start, scope.timezone):%Y-%m-%d %H:%M}", "end": f"{_local(e.end, scope.timezone):%Y-%m-%d %H:%M}"}
                     for e in events
@@ -442,6 +444,12 @@ def offered_crm_emails(drafts: list[dict[str, Any]]) -> set[str]:
             if isinstance(question, dict) and str(question.get("id") or "").startswith(CRM_QUESTION_PREFIX):
                 emails.update(e.lower() for e in find_emails(question.get("question") or ""))
     return emails
+
+
+def offered_crm_matches(draft: dict[str, Any] | None) -> bool:
+    """Whether this draft asked the organizer to confirm CRM matches - the only
+    case in which the organizer can decline them."""
+    return bool(draft) and any(isinstance(q, dict) and str(q.get("id") or "").startswith(CRM_QUESTION_PREFIX) for q in draft.get("questions") or [])
 
 
 def warned_of_conflict(draft: dict[str, Any] | None) -> bool:

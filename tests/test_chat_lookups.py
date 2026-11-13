@@ -180,6 +180,17 @@ def test_none_of_these_skips_the_crm_and_asks_for_the_email(service):
     assert [q["id"] for q in result["questions"]] == ["invitee-email-amit"]
 
 
+def test_model_cannot_skip_the_crm_on_its_own(service):
+    # No CRM-match question was ever asked, so "not in CRM" from the model is ignored.
+    service.context.customers = {"amit": [AMIT]}
+    service.llm = ScriptedLLM([_meeting_turn(platform="ZOOM", start_local_date="2026-10-18", start_local_time="15:00", invitees_not_in_crm=["Amit"])])
+
+    result = _ok(service, _with_requester())["result"]
+
+    assert ("search", ORG, REQUESTER["userId"], "Amit") in service.context.calls
+    assert [q["id"] for q in result["questions"]] == ["invitee-crm-amit"]
+
+
 def test_without_requester_no_lookup_is_made(service):
     service.context.customers = {"amit": [AMIT]}
     service.llm = ScriptedLLM([_meeting_turn(platform="ZOOM", start_local_date="2026-10-18", start_local_time="15:00", invitees_without_email=["Amit"])])

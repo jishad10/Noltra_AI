@@ -118,18 +118,21 @@ If the time chosen in this turn overlaps an existing event, the AI leaves
 The organizer can keep the clashing time only after this question has been
 asked on the pending draft.
 
-## 4. Response fields assumed
+## 4. Response fields read
 
+These are confirmed against the live backend (`api.noltra.ai`, 2026-11-13).
 The AI reads only these fields and ignores anything it cannot parse:
 
-- **Customers:** `items[].id` (or `_id`/`contactId`), `name`, `email`,
-  `company`, `jobTitle`, and `pagination.total`.
+- **Customers:** `items[].id`, `name`, `email`, `company`, `jobTitle`, and
+  `pagination.total`.
 - **Availability:** `availability.availability`, `dataAvailability.availability`,
-  and `availability.suggestions[]` with `startsAt`/`endsAt` (also accepted:
-  `start`/`end`, `startTime`/`endTime`).
-- **Events:** `items[]` with `startTime`/`endTime` (or `startsAt`/`endsAt`,
-  `start`/`end`, Google-style `{dateTime}`), plus `title` and `status`.
-  Events marked `CANCELLED` or `FAILED` are ignored.
+  and `availability.suggestions[]` with `startsAt`/`endsAt`.
+- **Events:** `items[]` with `startsAt`/`endsAt`, `title` and `status`. Paging
+  fields (`page`, `limit`, `total`, `pages`) are at the top level. Events with
+  status `CANCELLED` or `FAILED` are not treated as busy.
 
-Please confirm the field names for availability suggestions and events. The
-outline in the context API document leaves them open.
+## 5. Open question
+
+Availability returned only 1 suggestion on a day with no busy events, even
+though `suggestionLimit=5` was sent. Is that expected (business hours, or one
+suggestion per day)?

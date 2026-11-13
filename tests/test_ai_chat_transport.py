@@ -11,8 +11,10 @@ import asyncio
 import io
 import json
 
+import httpx
 import pytest
 from docx import Document
+from PIL import Image
 from pypdf import PdfWriter
 
 from app.deps import get_backend_context_client
@@ -21,15 +23,22 @@ from app.routers import ai_chat as ai_chat_router
 from src.attachments import AttachmentError, read_attachment
 from src.backend_context import BackendContextError
 from src.config import settings
-from src.llm import LLMRateLimitError, LLMTurn
+from src.llm import LLMRateLimitError, LLMRequestRejected, LLMTurn
 
 from .conftest import sse_events
-from .fakes import ScriptedLLM, tool_call
+from .fakes import ScriptedLLM, StreamingScriptedLLM, tool_call
 from .test_ai_chat import SECRET, URL, Service, _ok, _request, _turn
 from .test_chat_lookups import AMIT, CRM_QUESTION, REQUESTER, FakeContext
 
 SSE = {**SECRET, "accept": "text/event-stream"}
-PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+def image_bytes(fmt: str = "PNG", size: tuple[int, int] = (4, 4)) -> bytes:
+    """A real, decodable image (uploads are fully decoded before a turn starts)."""
+    out = io.BytesIO()
+    Image.new("RGB", size, (200, 30, 30)).save(out, format=fmt)
+    return out.getvalue()
+
+
+PNG = image_bytes("PNG")
 
 
 def text_pdf(text: str = "Invoice total is 4200 dollars") -> bytes:
@@ -149,6 +158,7 @@ def test_sse_streams_progress_then_exactly_one_result(service):
     assert names.count("result") == 1 and "error" not in names
     stages = [data["stage"] for name, data in events if name == "activity"]
     assert stages[0] == "planning" and stages[-1] == "reviewing"
+    assert "agent_finished" in stages and set(stages) <= {"planning", "tool_started", "tool_finished", "agent_finished", "reviewing"}
     activity = next(data for name, data in events if name == "activity")
     assert activity["agent"] == "chief_of_staff" and activity["agent_display_name"] == "Laura"
     final = events[-1][1]
@@ -326,7 +336,7 @@ def test_too_many_files_is_413(service, monkeypatch):
 
 
 def test_oversized_files_are_413(service, monkeypatch):
-    monkeypatch.setattr(settings, "chat_max_upload_bytes", 40)
+    monkeypatch.setattr(settings, "chat_max_upload_bytes", len(PNG) + 10)
     response = _multipart(service, _request("Read this"), [("files", ("big.png", PNG + b"\x00" * 64, "image/png"))])
 
     assert response.status_code == 413
@@ -481,6 +491,7 @@ def test_crm_update_continues_its_pending_draft(service):
 
 
 def test_crm_update_is_not_offered_without_lookups(service):
+    app.dependency_overrides[get_backend_context_client] = lambda: None  # Main Backend not configured
     service.llm = ScriptedLLM([_turn()])
     _ok(service, _request("Good morning"))
 
@@ -501,19 +512,20 @@ def _confirmed_task_turn() -> tuple[LLMTurn, dict]:
     return turn, draft
 
 
-def test_customer_id_is_sent_only_when_enabled(service, monkeypatch):
+def test_confirmed_customer_id_is_sent_by_default_and_can_be_switched_off(service, monkeypatch):
     amit = {**AMIT, "id": "6af40fef9ff07abe4d79f244"}
     service.context.customers = {"amit@acme.com": [amit], "amit": [amit]}
     turn, draft = _confirmed_task_turn()
 
     service.llm = ScriptedLLM([turn])
-    off = _ok(service, _with_requester("Yes", pendingDrafts=[draft]))["result"]["proposal"]
-    assert "customerId" not in off
-
-    monkeypatch.setattr(settings, "chat_emit_customer_id", True)
-    service.llm = ScriptedLLM([turn])
-    on = _ok(service, _with_requester("Yes", pendingDrafts=[draft], idempotencyKey="second-turn"))["result"]["proposal"]
+    on = _ok(service, _with_requester("Yes", pendingDrafts=[draft]))["result"]["proposal"]
     assert on["customerId"] == "6af40fef9ff07abe4d79f244"
+
+    # Off-switch for an older Main Backend that rejects unknown payload fields.
+    monkeypatch.setattr(settings, "chat_emit_customer_id", False)
+    service.llm = ScriptedLLM([turn])
+    off = _ok(service, _with_requester("Yes", pendingDrafts=[draft], idempotencyKey="second-turn"))["result"]["proposal"]
+    assert "customerId" not in off
 
 
 def test_customer_id_is_never_a_non_backend_id(service, monkeypatch):
@@ -565,3 +577,206 @@ def test_promise_guard_runs_only_once(service):
 
     assert body["reply"]["content"] == "Let me check that."
     assert len(service.llm.calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# Live reply streaming
+# ---------------------------------------------------------------------------
+
+
+def _shown(events: list[tuple[str, dict]], upto: int | None = None) -> str:
+    """The text a client following text_delta / text_reset shows after events[:upto]."""
+    text = ""
+    for name, data in events[:upto]:
+        if name == "text_reset":
+            text = ""
+        elif name == "text_delta":
+            text += data["text"]
+    return text
+
+
+def _stage_index(events: list[tuple[str, dict]], stage: str) -> int:
+    return next(i for i, (name, data) in enumerate(events) if name == "activity" and data["stage"] == stage)
+
+
+def test_sse_streams_the_reply_while_the_model_is_writing_it(service):
+    reply = "Good morning. Your pipeline has three open deals worth a look today."
+    service.llm = StreamingScriptedLLM([_turn("CHAT", reply)])
+
+    _, events = _stream(service, _request("Good morning"))
+
+    model_done = _stage_index(events, "agent_finished")
+    live = [data["text"] for name, data in events[:model_done] if name == "text_delta"]
+    assert len(live) > 3 and "".join(live) == reply  # arrived in pieces, before the model step ended
+    assert "text_reset" not in [name for name, _ in events]
+    assert events[-1][0] == "result" and _shown(events, -1) == events[-1][1]["reply"]["content"] == reply
+    assert service.llm.streamed == 1
+
+
+def test_live_text_the_final_reply_replaces_is_withdrawn(service):
+    claim = "Done - I created the task for you."
+    service.llm = StreamingScriptedLLM([_turn("CHAT", claim)])
+
+    _, events = _stream(service, _request("Create a task to call Amit"))
+
+    final = events[-1][1]["reply"]["content"]
+    assert final != claim  # the service never claims execution
+    reset = [name for name, _ in events].index("text_reset")
+    assert _shown(events, reset) == claim
+    assert _shown(events, -1) == final
+
+
+def test_live_text_from_a_discarded_attempt_is_withdrawn_before_the_next(service):
+    service.llm = StreamingScriptedLLM([_turn("CHAT", "Let me check that."), _turn("CHAT", "Nothing has changed since yesterday.")])
+
+    _, events = _stream(service, _with_requester("Anything new?"))
+
+    names = [name for name, _ in events]
+    assert names.count("text_reset") == 1
+    assert _shown(events, names.index("text_reset")) == "Let me check that."
+    assert _shown(events, -1) == events[-1][1]["reply"]["content"] == "Nothing has changed since yesterday."
+    assert service.llm.streamed == 2
+
+
+def test_json_transport_never_streams_from_the_model(service):
+    service.llm = StreamingScriptedLLM([_turn()])
+
+    assert service.post(_request("Good morning")).status_code == 200
+    assert service.llm.streamed == 0 and len(service.llm.calls) == 1
+
+
+def test_sse_replay_sends_the_stored_reply_without_a_model_call(service):
+    service.llm = StreamingScriptedLLM([_turn("CHAT", "Good morning to you.")])
+    _, first = _stream(service, _request("Good morning"))
+    _, replay = _stream(service, _request("Good morning"))
+
+    assert service.llm.streamed == 1
+    assert replay[-1] == first[-1]
+    assert _shown(replay, -1) == replay[-1][1]["reply"]["content"]
+
+
+# ---------------------------------------------------------------------------
+# Content-Length on multipart requests
+# ---------------------------------------------------------------------------
+
+
+def test_multipart_without_a_content_length_is_refused_before_reading(service):
+    form = {key: value if isinstance(value, str) else json.dumps(value) for key, value in _request("Review this").items()}
+    built = httpx.Request("POST", "http://testserver" + URL, data=form, files=[("files", ("a.png", PNG, "image/png"))])
+    body = built.read()
+
+    response = service.client.post(URL, headers={**SSE, "content-type": built.headers["content-type"]}, content=iter([body]))
+
+    assert response.status_code == 411
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json() == {"code": "LENGTH_REQUIRED", "message": "A multipart chat request must send a Content-Length header.", "retryable": False}
+    assert service.llm.calls == []
+
+    # The same body with its length is accepted.
+    accepted = service.client.post(URL, headers={**SECRET, "content-type": built.headers["content-type"]}, content=body)
+    assert accepted.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Images are decoded before the turn starts
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("fmt", "media_type"), [("PNG", "image/png"), ("JPEG", "image/jpeg"), ("WEBP", "image/webp"), ("GIF", "image/gif")])
+def test_every_supported_image_type_reaches_the_model(service, fmt, media_type):
+    # The client's name and content type are ignored: the type comes from the bytes.
+    response = _multipart(service, _request("What is this?"), [("files", ("upload.bin", image_bytes(fmt), "application/octet-stream"))])
+
+    assert response.status_code == 200
+    parts = service.llm.calls[0]["messages"][-1]["content"]
+    assert any(p.get("type") == "image_url" and p["image_url"]["url"].startswith(f"data:{media_type};base64,") for p in parts)
+
+
+@pytest.mark.parametrize("damage", [
+    lambda data: data[: len(data) // 2],                          # truncated
+    lambda data: data[:12] + b"\x00\x00\x00\x00" + data[16:],      # broken IHDR chunk
+    lambda data: data[:8] + b"\x00" * 32,                         # only the signature
+], ids=["truncated", "broken-header", "signature-only"])
+def test_a_damaged_image_is_refused_before_any_stream(service, damage):
+    response = _multipart(service, _request("What is this?"), [("files", ("photo.png", damage(PNG), "image/png"))], headers=SSE)
+
+    assert response.status_code == 422
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json() == {"code": "INVALID_ATTACHMENT", "message": "'photo.png' could not be read. It may be damaged.", "retryable": False}
+    assert service.llm.calls == []
+
+
+def test_an_image_with_too_many_pixels_is_413_without_decoding(service, monkeypatch):
+    monkeypatch.setattr(settings, "chat_max_image_pixels", 100)
+    response = _multipart(service, _request("What is this?"), [("files", ("huge.png", image_bytes("PNG", (20, 20)), "image/png"))])
+
+    assert response.status_code == 413
+    assert response.json()["code"] == "UPLOAD_TOO_LARGE"
+    assert service.llm.calls == []
+
+
+class _RejectingLLM:
+    async def complete(self, **kwargs):
+        raise LLMRequestRejected("OpenAI request failed: Error code: 400 - image_parse_error")
+
+
+@pytest.mark.parametrize("headers", [None, SSE], ids=["json", "sse"])
+def test_a_request_the_model_refuses_is_not_retryable(service, headers):
+    service.llm = _RejectingLLM()
+
+    response = service.post(_request("Good morning"), headers=headers)
+
+    expected = {"code": "MODEL_REJECTED_REQUEST", "message": "The chat model could not read this message or one of its files.", "retryable": False}
+    if headers is None:
+        assert response.status_code == 422 and response.json() == expected
+    else:
+        assert sse_events(response.text)[-1] == ("error", {**expected, "detail": expected["message"]})
+
+
+# ---------------------------------------------------------------------------
+# CRM record search
+# ---------------------------------------------------------------------------
+
+
+class _Records:
+    def __init__(self, records):
+        self.records = records
+
+    async def crm_records(self, org, provider, object_type, *, page=1, limit=20, external_id=None):
+        return {"items": self.records, "pagination": {"page": 1, "limit": limit, "total": len(self.records), "pages": 1}}
+
+
+def _search(query: str) -> list[str]:
+    from types import SimpleNamespace
+
+    from src.chat_crm import find_records
+
+    records = [
+        {"externalId": "101", "properties": {"firstname": "Maria", "lastname": "Johnson (Sample Contact)", "email": "emailmaria@hubspot.com"}},
+        {"externalId": "102", "properties": {"firstname": "Brian", "lastname": "Halligan (Sample Contact)", "email": "bh@hubspot.com"}},
+    ]
+    scope = SimpleNamespace(client=_Records(records), organization_id="org")
+    matches, _, _ = asyncio.run(find_records(scope, "HUBSPOT", "contacts", query))
+    return [m["externalId"] for m in matches]
+
+
+@pytest.mark.parametrize(("query", "expected"), [
+    ("Maria Johnson", ["101"]),                       # first and last name are separate properties
+    ("maria johnson (sample contact)", ["101"]),      # punctuation ignored
+    ("Johnson, Maria", ["101"]),                      # any order
+    ("emailmaria@hubspot.com", ["101"]),
+    ("hubspot.com", ["101", "102"]),
+    ("Maria Halligan", []),                           # every word must match the same record
+    ("102", ["102"]),                                 # exact externalId
+    ("  ", []),
+])
+def test_crm_record_search_matches_every_word_across_properties(query, expected):
+    assert _search(query) == expected
+
+
+@pytest.mark.parametrize("configured", ["https://api.noltra.ai", "https://api.noltra.ai/", "https://api.noltra.ai/api", "https://api.noltra.ai/api/", "https://api.noltra.ai/api/v1", " https://api.noltra.ai/api/v1/ "])
+def test_backend_api_url_is_reduced_to_the_origin(configured):
+    from src.config import Settings
+
+    assert Settings(backend_api_url=configured).backend_api_url == "https://api.noltra.ai"
+    assert Settings(backend_api_url="http://127.0.0.1:5000/api").backend_api_url == "http://127.0.0.1:5000"

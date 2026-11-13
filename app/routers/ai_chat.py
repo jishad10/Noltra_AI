@@ -2,9 +2,10 @@
 
 One structured chat engine (src/chat_turn.py) behind two transports:
 
-- `Accept: text/event-stream` -> Server-Sent Events: `activity`, `text_delta`,
-  `text_reset`, a `: ping` comment at least every 15s, then exactly one
-  terminal `result` (the complete `AiChatTurnResponse`) or `error`.
+- `Accept: text/event-stream` -> Server-Sent Events: `activity`, `text_delta`
+  (the reply while the model is still writing it), `text_reset`, a `: ping`
+  comment at least every 15s, then exactly one terminal `result` (the complete
+  `AiChatTurnResponse`) or `error`.
 - anything else -> the raw JSON `AiChatTurnResponse`, as before.
 
 And two request bodies:
@@ -40,6 +41,7 @@ from pydantic import ValidationError
 from starlette.datastructures import UploadFile
 
 from src.attachments import SUPPORTED_FILES, AttachmentError, read_attachment
+from src.briefing_idempotency import IdempotencyStoreUnavailable
 from src.chat_turn import ChatTurnError, chat_fingerprint, run_chat_turn
 from src.config import settings
 from src.types import Attachment
@@ -89,6 +91,10 @@ class _ChatRoute(APIRoute):
         return route_handler
 
 
+def _store_unavailable() -> ChatTurnError:
+    return ChatTurnError(503, "IDEMPOTENCY_UNAVAILABLE", "The chat turn could not be recorded. Retry the request.", True)
+
+
 def require_chat_service_secret(secret: str | None = Depends(ai_service_secret_scheme)) -> None:
     configured = settings.ai_actions_shared_secret
     if not configured or not secret or not hmac.compare_digest(secret.encode(), configured.encode()):
@@ -133,6 +139,9 @@ async def _read_turn(request: Request) -> tuple[AiChatTurnRequest, tuple[Attachm
             raise ChatTurnError(400, "INVALID_CHAT_REQUEST", "The chat turn request is not valid JSON.", False) from exc
 
     length = request.headers.get("content-length")
+    if settings.chat_require_content_length and (length is None or not length.isdigit()):
+        # Without a declared size an oversized upload could only be refused after reading it.
+        raise ChatTurnError(411, "LENGTH_REQUIRED", "A multipart chat request must send a Content-Length header.", False)
     if length is not None and length.isdigit() and int(length) > settings.chat_max_upload_bytes + _MAX_FIELD_BYTES:
         limit_mb = settings.chat_max_upload_bytes // (1024 * 1024)
         raise ChatTurnError(413, "UPLOAD_TOO_LARGE", f"The upload is too large. The limit is {limit_mb} MB of files.", False)
@@ -178,7 +187,10 @@ class _Turn:
         self.log_ctx = {"turnId": payload.turn_id, "organizationId": payload.organization_id, "conversationId": payload.conversation.id}
 
     async def claim(self) -> Any:
-        claim = await asyncio.to_thread(self.store.claim, self.key, self.fingerprint, self.owner)
+        try:
+            claim = await asyncio.to_thread(self.store.claim, self.key, self.fingerprint, self.owner)
+        except IdempotencyStoreUnavailable as exc:
+            raise _store_unavailable() from exc
         if claim.state == "CONFLICT":
             raise ChatTurnError(409, "IDEMPOTENCY_CONFLICT", "idempotencyKey was already used with a different chat turn.", False)
         return claim
@@ -223,7 +235,10 @@ class _Turn:
             except Exception as exc:
                 logger.exception("Chat turn failed: %s", self.log_ctx)
                 raise ChatTurnError(500, "INTERNAL_ERROR", "The chat turn could not be processed.", True) from exc
-            stored = await asyncio.to_thread(self.store.complete, self.key, self.owner, response)
+            try:
+                stored = await asyncio.to_thread(self.store.complete, self.key, self.owner, response)
+            except IdempotencyStoreUnavailable as exc:
+                raise _store_unavailable() from exc
             completed = True
         finally:
             if not completed:
@@ -250,16 +265,28 @@ def _text_chunks(text: str, words: int = 6) -> list[str]:
 def _stream(turn: _Turn, first_claim: Any, llm_client: Any, history_loader: Any, context_client: Any) -> AsyncIterator[str]:
     async def events() -> AsyncIterator[str]:
         queue: asyncio.Queue[str | None] = asyncio.Queue()
+        shown: list[str] = []  # streamed text the client shows since its last text_reset
 
         async def on_event(event: str, data: dict[str, Any]) -> None:
+            if event == "text_delta":
+                shown.append(data["text"])
+            elif event == "text_reset":
+                shown.clear()
             await queue.put(_sse(event, data))
 
         async def work() -> None:
             try:
                 stored = await turn.result(first_claim, llm_client, history_loader, context_client, on_event)
-                # The final reply is authoritative; these deltas are temporary UI text.
-                for chunk in _text_chunks(stored["reply"]["content"]):
-                    await queue.put(_sse("text_delta", {"text": chunk}))
+                # The final reply is authoritative. If the live text is its beginning,
+                # send the rest; otherwise withdraw it and send the final reply. Either
+                # way the text shown when `result` arrives is exactly `reply.content`.
+                final, current = stored["reply"]["content"], "".join(shown)
+                if not final.startswith(current):
+                    await on_event("text_reset", {})
+                    current = ""
+                if rest := final[len(current):]:
+                    for chunk in _text_chunks(rest):
+                        await on_event("text_delta", {"text": chunk})
                 await queue.put(_sse("result", stored))
             except ChatTurnError as exc:
                 await queue.put(_sse("error", {**exc.body(), "detail": exc.message}))
@@ -302,12 +329,13 @@ _ERRORS = {
     401: "Missing or invalid shared secret",
     408: "Processing timeout (retryable)",
     409: "idempotencyKey reused with a different chat turn",
+    411: "Multipart request without a Content-Length header",
     413: "Too many files, or files too large",
     415: "Unsupported file type",
     422: "Unreadable file, or no valid result could be produced safely",
     429: "Model rate limited (retryable)",
     500: "Internal error (retryable)",
-    503: "Model unavailable (retryable)",
+    503: "Model or idempotency store unavailable (retryable)",
 }
 
 _REQUEST_BODY = {

@@ -76,7 +76,8 @@ Both require `x-ai-actions-secret` and never accept a user JWT.
 from the backend; it may read one bounded page of older history from the
 backend's `olderMessagesPath`, but it never creates a task or meeting - a
 proposal is only ever prepared for the organizer to review and approve. Turns are
-idempotent per `idempotencyKey` in a durable SQLite store (`CHAT_IDEMPOTENCY_*`).
+idempotent per `idempotencyKey` in a durable store: Redis when `REDIS_URL` is set
+(shared by replicas on every host), otherwise SQLite on the data volume (`CHAT_IDEMPOTENCY_*`).
 The briefing endpoint receives an authorized fact envelope from the backend and
 uses only those facts. The chat UI renders stored
 conversation replies, while cards for decisions, action proposals, metrics,
@@ -94,7 +95,7 @@ keeps approvals and execution state backend-authoritative.
   briefing.py   Daily executive briefing generator
   executive_briefing.py  Main Backend executive briefing pipeline (briefings/generate)
   briefing_contract.py   Briefing section registry + final response validator
-  briefing_idempotency.py  Durable SQLite idempotency stores for briefings and chat turns
+  briefing_idempotency.py  Durable idempotency stores for briefings and chat turns (SQLite, or Redis via REDIS_URL)
   chat_turn.py  Main Backend AI chat turn pipeline (ai/chat)
   chat_history.py  Bounded older-history page loader for chat turns
   llm.py        LLM client + shared tool-use loop

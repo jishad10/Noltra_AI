@@ -40,6 +40,8 @@ CRM_LOOKUP_TOOLS = frozenset({FIND_RECORDS, GET_FIELDS, LIST_OBJECTS})
 
 _OBJECT_RE = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
 _SEARCH_PAGES = 5
+# Words of a record search; punctuation such as "(Sample Contact)" or "Smith," is ignored.
+_WORD_RE = re.compile(r"[^\W_]+(?:[@.+'-][^\W_]+)*")
 _PAGE_SIZE = 20
 _MAX_MATCHES = 10
 _MAX_FIELDS = 40
@@ -144,8 +146,11 @@ CRM_TOOL_SPECS: list[dict[str, Any]] = [
 async def find_records(scope: Any, provider: str, object_type: str, query: str) -> tuple[list[dict[str, Any]], int, bool]:
     """Records whose externalId or any property value contains `query`. Main
     Backend's records route has no search, so up to 5 pages are scanned.
+    Every word of `query` must appear in some property, so "Maria Johnson" finds a
+    contact whose first and last names are separate properties.
     Returns (matches, records scanned, whether more records exist)."""
     needle = query.strip().lower()
+    words = _WORD_RE.findall(needle)
     matches: list[dict[str, Any]] = []
     scanned, more = 0, False
     for page in range(1, _SEARCH_PAGES + 1):
@@ -154,8 +159,10 @@ async def find_records(scope: Any, provider: str, object_type: str, query: str) 
         scanned += len(items)
         for record in items:
             properties = record.get("properties") if isinstance(record.get("properties"), dict) else {}
-            hit = {k for k, v in properties.items() if v is not None and needle in str(v).lower()}
-            if hit or str(record.get("externalId", "")).lower() == needle:
+            values = {k: str(v).lower() for k, v in properties.items() if v is not None}
+            hit = {k for k, v in values.items() if any(word in v for word in words)}
+            every_word = bool(words) and all(any(word in v for v in values.values()) for word in words)
+            if every_word or str(record.get("externalId", "")).lower() == needle:
                 matches.append(_summary(record, hit))
         pagination = body.get("pagination") if isinstance(body.get("pagination"), dict) else body
         pages = pagination.get("pages") if isinstance(pagination.get("pages"), int) else page

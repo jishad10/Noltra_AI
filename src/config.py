@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import re
+
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -50,6 +53,15 @@ class Settings(BaseSettings):
     briefing_lease_seconds: float = 75.0
     briefing_wait_seconds: float = 50.0
 
+    # Shared idempotency for chat turns and briefings. Unset: SQLite on the data
+    # volume (one host). Set it (Main Backend's Redis works - every key carries
+    # `redis_key_prefix`) whenever replicas run on more than one host.
+    redis_url: str | None = None
+    redis_key_prefix: str = "noltra-ai:idempotency:"
+    # Multipart chat requests must declare their size up front (HTTP 411 otherwise),
+    # so an oversized upload is refused before its body is read.
+    chat_require_content_length: bool = True
+
     # AI chat turns (POST /api/v1/ai/chat). The model budget (all model calls of
     # one turn) and the duplicate wait must stay inside Main Backend's HTTP
     # timeout; the lease outlives one attempt so a crashed one is retried.
@@ -68,17 +80,29 @@ class Settings(BaseSettings):
     chat_max_lookup_rounds: int = 4
     chat_availability_buffer_minutes: int = 15
     chat_availability_suggestion_limit: int = 5
-    # Put the confirmed Main Backend customer id on task/meeting proposals as
-    # `customerId`. Main Backend rejects unknown payload fields, so turn this on
-    # only once the deployed Main Backend accepts `customerId`.
-    chat_emit_customer_id: bool = False
+    # Put the confirmed Main Backend customer id on task/meeting proposals and
+    # clarification drafts as `customerId` (contract §8.1). Main Backend accepts
+    # it, checks it against the organization and maps it to `contactIds`. Set
+    # CHAT_EMIT_CUSTOMER_ID=false only against an older Main Backend that rejects
+    # unknown payload fields.
+    chat_emit_customer_id: bool = True
 
     # Files uploaded to POST /api/v1/ai/chat: the combined size of the files, matching
     # Main Backend's limit and client_max_body_size in NGINX_SETUP.md - raise them together.
     chat_max_upload_bytes: int = 20 * 1024 * 1024
     chat_max_attachments: int = 5
+    # Images are decoded before the turn starts; this bounds that work (and refuses
+    # decompression bombs, whose header claims an enormous size).
+    chat_max_image_pixels: int = 50_000_000
     # Each file's text is re-sent on every model call of the turn, so this bounds cost.
     chat_max_attachment_text_chars: int = 50_000
+
+    @field_validator("backend_api_url")
+    @classmethod
+    def _backend_origin(cls, value: str) -> str:
+        """Main Backend's origin only. Every path the AI calls already starts with
+        `/api/v1`, so a configured `.../api` or `.../api/v1` would double it."""
+        return re.sub(r"(?:/api(?:/v1)?)?/*$", "", value.strip())
 
     @property
     def llm_configured(self) -> bool:

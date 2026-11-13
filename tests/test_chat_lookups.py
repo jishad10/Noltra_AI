@@ -191,15 +191,35 @@ def test_model_cannot_skip_the_crm_on_its_own(service):
     assert [q["id"] for q in result["questions"]] == ["invitee-crm-amit"]
 
 
-def test_without_requester_no_lookup_is_made(service):
+@pytest.mark.parametrize("requester", [None, {"name": "No id"}, {"userId": "", "name": "Empty id"}, {"userId": "u1"}])
+def test_a_turn_without_a_requester_id_is_rejected_before_any_work(service, requester):
+    body = _request("Schedule a Zoom meeting with Amit tomorrow at 15:00")
+    if requester is None:
+        body.pop("requester")
+    else:
+        body["requester"] = requester
+
+    response = service.post(body)
+
+    assert response.status_code == 400
+    assert response.json()["code"] == "INVALID_CHAT_REQUEST"
+    assert "requester" in response.json()["message"]
+    assert service.context.calls == [] and service.llm.calls == []
+
+
+def test_an_empty_requester_name_is_accepted(service):
+    service.llm = ScriptedLLM([_turn()])
+    assert _ok(service, _request("Good morning", requester={"userId": REQUESTER["userId"], "name": ""}))["result"] == {"type": "MESSAGE"}
+
+
+def test_lookups_use_only_the_requester_from_the_request(service):
     service.context.customers = {"amit": [AMIT]}
     service.llm = ScriptedLLM([_meeting_turn(platform="ZOOM", start_local_date="2026-10-18", start_local_time="15:00", invitees_without_email=["Amit"])])
 
-    result = _ok(service, _request("Schedule a Zoom meeting with Amit tomorrow at 15:00"))["result"]
+    _ok(service, _with_requester())
 
-    assert service.context.calls == []
-    assert [q["question"] for q in result["questions"]] == ["What email address should be used to invite Amit?"]
-    assert "search_customers" not in str(service.llm.calls[0]["tools"])
+    assert service.context.calls
+    assert {call[1:3] for call in service.context.calls} == {(ORG, REQUESTER["userId"])}
 
 
 def test_lookup_failure_falls_back_to_asking(service):
@@ -485,6 +505,7 @@ def test_question_about_a_customer_confirms_before_answering(service):
 
 
 def test_without_lookups_the_model_is_told_it_cannot_see_the_crm(service):
+    app.dependency_overrides[get_backend_context_client] = lambda: None  # Main Backend not configured
     service.llm = ScriptedLLM([_turn()])
 
     _ok(service, _request("Is John in the CRM?"))

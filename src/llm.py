@@ -26,7 +26,14 @@ class LLMRateLimitError(RuntimeError):
     """The provider rate-limited the request; callers may surface a retryable 429."""
 
 
+class LLMRequestRejected(RuntimeError):
+    """The provider refused this request as invalid (HTTP 400): for example an image it
+    cannot read, or a conversation that is too long. Sending it again cannot succeed."""
+
+
 TextSink = Callable[[str], Awaitable[None]]
+# (tool name, the tool call's arguments received so far - an unfinished JSON object)
+ToolArgumentsSink = Callable[[str, str], Awaitable[None]]
 
 
 class LLMClient(Protocol):
@@ -95,9 +102,11 @@ class OpenAIChatClient:
                 # explicitly disabled, so do that once instead of surfacing a 500.
                 try:
                     return await client.chat.completions.create(**kwargs, reasoning_effort="none")
+                except BadRequestError as retry_exc:
+                    raise LLMRequestRejected(f"OpenAI request failed: {retry_exc}") from retry_exc
                 except APIError as retry_exc:
                     raise RuntimeError(f"OpenAI request failed: {retry_exc}") from retry_exc
-            raise RuntimeError(f"OpenAI request failed: {exc}") from exc
+            raise LLMRequestRejected(f"OpenAI request failed: {exc}") from exc
         except RateLimitError as exc:
             raise LLMRateLimitError(f"OpenAI request failed: {exc}") from exc
         except APIError as exc:
@@ -125,12 +134,14 @@ class OpenAIChatClient:
         system: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
-        on_text: TextSink,
+        on_text: TextSink | None = None,
         force_tool: str | None = None,
+        on_tool_arguments: ToolArgumentsSink | None = None,
     ) -> LLMTurn:
         """Same result as complete(), but hands each text fragment to `on_text` as it
-        arrives. Tool calls arrive as fragments too and are reassembled by index."""
-        from openai import APIError
+        arrives. Tool calls arrive as fragments too and are reassembled by index;
+        `on_tool_arguments` sees each call's arguments grow as they arrive."""
+        from openai import APIError, RateLimitError
 
         stream = await self._create({**self._request(system, messages, tools, force_tool), "stream": True})
         content: list[str] = []
@@ -142,15 +153,28 @@ class OpenAIChatClient:
                 delta = chunk.choices[0].delta
                 if delta.content:
                     content.append(delta.content)
-                    await on_text(delta.content)
+                    if on_text is not None:
+                        await on_text(delta.content)
                 for tc in delta.tool_calls or []:
                     slot = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
                     slot["id"] = tc.id or slot["id"]
                     if tc.function is not None:
                         slot["name"] += tc.function.name or ""
                         slot["arguments"] += tc.function.arguments or ""
+                        if on_tool_arguments is not None and tc.function.arguments:
+                            await on_tool_arguments(slot["name"], slot["arguments"])
+        except RateLimitError as exc:
+            raise LLMRateLimitError(f"OpenAI request failed: {exc}") from exc
         except APIError as exc:
             raise RuntimeError(f"OpenAI request failed: {exc}") from exc
+        finally:
+            # Also on cancellation (client disconnect, timeout): free the connection.
+            close = getattr(stream, "close", None)
+            if close is not None:
+                try:
+                    await close()
+                except Exception:  # noqa: BLE001 - never mask the real outcome
+                    pass
 
         tool_calls = [
             LLMToolCall(id=slot["id"], name=slot["name"], arguments=json.loads(slot["arguments"] or "{}"))

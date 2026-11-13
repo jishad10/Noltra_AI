@@ -14,7 +14,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.deps import get_chat_history_loader, get_chat_store, get_llm_client
+from app.deps import get_backend_context_client, get_chat_history_loader, get_chat_store, get_llm_client
 from app.main import app
 from src.briefing_idempotency import ChatIdempotencyStore
 from src.chat_history import fetch_older_messages
@@ -43,6 +43,7 @@ def _request(content: str = "Schedule a meeting with Amit tomorrow afternoon", *
         "turnId": f"chat-turn-{MESSAGE_ID}",
         "idempotencyKey": f"chat-turn-{MESSAGE_ID}",
         "organizationId": ORG,
+        "requester": {"userId": "6ab750494438958c8b717d20", "name": "Example Organizer"},
         "conversation": {"id": CONVERSATION, "title": "New Chat", "selectedAgent": dict(LAURA)},
         "message": message,
         "recentMessages": [
@@ -106,6 +107,8 @@ class Service:
         app.dependency_overrides[get_chat_store] = lambda: self.store
         app.dependency_overrides[get_llm_client] = lambda: self.llm
         app.dependency_overrides[get_chat_history_loader] = lambda: loader
+        # Lookup behaviour is covered in test_chat_lookups / test_ai_chat_transport.
+        app.dependency_overrides[get_backend_context_client] = lambda: None
 
     def post(self, body: dict, headers: dict | None = None):
         return self.client.post(URL, headers=SECRET if headers is None else headers, json=body)
@@ -583,3 +586,22 @@ def test_repeatedly_malformed_model_output_is_422_never_a_fallback_200(service):
     response = service.post(_request("Good morning"))
     assert response.status_code == 422
     assert response.json() == {"code": "CHAT_RESULT_UNAVAILABLE", "message": "A valid chat result could not be produced for this turn.", "retryable": False}
+
+
+def test_a_meeting_with_known_attendees_is_titled_instead_of_asking(service):
+    service.llm = ScriptedLLM([_turn("MEETING", "When, and what is Amit's email?", "CLARIFICATION",
+                                     meeting={"platform": "GOOGLE_MEET", "invitees_without_email": ["Amit"]})])
+
+    result = _ok(service, _request("Schedule a Google Meet with Amit"))["result"]
+
+    assert result["type"] == "CLARIFICATION"
+    assert result["draft"]["payload"]["title"] == "Meeting with Amit"
+    assert "title" not in [q["field"] for q in result["questions"]]
+
+
+def test_a_meeting_with_no_known_attendee_still_asks_for_a_title(service):
+    service.llm = ScriptedLLM([_turn("MEETING", "What is it about?", "CLARIFICATION", meeting={"platform": "ZOOM"})])
+
+    result = _ok(service, _request("Set up a Zoom meeting"))["result"]
+
+    assert "title" in [q["field"] for q in result["questions"]]

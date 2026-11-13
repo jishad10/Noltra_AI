@@ -15,6 +15,7 @@ import zipfile
 from typing import Any
 
 from docx import Document
+from PIL import Image
 from docx.table import Table
 from pypdf import PasswordType, PdfReader
 
@@ -57,6 +58,29 @@ def _image_type(data: bytes) -> str | None:
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
     return None
+
+
+_PILLOW_FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/gif": "GIF", "image/webp": "WEBP"}
+
+
+def _check_image(data: bytes, media_type: str, name: str) -> None:
+    """Decode the image completely, so a damaged one is refused before the turn
+    starts instead of failing at the model mid-stream. The size is checked from
+    the header first, so a decompression bomb is never decoded."""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if image.format != _PILLOW_FORMATS[media_type]:
+                raise AttachmentError(422, f"'{name}' could not be read. It may be damaged.")
+            if image.width * image.height > settings.chat_max_image_pixels:
+                raise AttachmentError(413, f"'{name}' has too many pixels. Resize it and upload it again.")
+            image.verify()  # structure and checksums
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()  # every pixel of the (first) frame decodes
+    except AttachmentError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - decoder boundary: untrusted bytes fail in many ways
+        logger.warning("Could not read an uploaded image: %s", type(exc).__name__)
+        raise AttachmentError(422, f"'{name}' could not be read. It may be damaged.") from exc
 
 
 def _is_docx(data: bytes) -> bool:
@@ -140,6 +164,7 @@ def read_attachment(filename: str | None, data: bytes) -> Attachment:
 
     image_type = _image_type(data)
     if image_type is not None:
+        _check_image(data, image_type, name)
         part = {"type": "image_url", "image_url": {"url": _data_url(image_type, data)}}
         return Attachment(name, (_text_part(name, "(image below)"), part))
 

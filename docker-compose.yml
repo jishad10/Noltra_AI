@@ -12,6 +12,8 @@ services:
       ANALYSIS_CACHE_PATH: /app/data/analysis_cache.json
       BRIEFING_IDEMPOTENCY_DB_PATH: /app/data/briefing_idempotency.sqlite3
       CHAT_IDEMPOTENCY_DB_PATH: /app/data/chat_idempotency.sqlite3
+      # Idempotency is on Redis instead when .env sets REDIS_URL - required as
+      # soon as replicas run on more than one host (AI_CHAT_API.md §5).
     ports:
       # Localhost only - Nginx proxies public traffic (see NGINX_SETUP.md).
       - "127.0.0.1:${HOST_PORT:-8001}:8001"

@@ -39,7 +39,7 @@ type AiChatTurnRequest = {
   turnId: string;
   idempotencyKey: string;
   organizationId: string;
-  requester?: { userId: string; name?: string };   // enables lookups
+  requester: { userId: string; name: string };     // required; name may be ""
   conversation: { id: string; title: string; selectedAgent: AgentIdentity };
   message: ChatMessage & { senderType: "USER" };
   recentMessages: ChatMessage[];                     // chronological
@@ -71,9 +71,14 @@ The form is turned back into the exact `AiChatTurnRequest` before validation.
 | File rule | Limit |
 |---|---|
 | Count | at most 5 |
-| Size | at most 20 MB combined |
+| Size | at most 20 MB combined; an image at most 50 megapixels |
 | Types | PDF, DOCX, PNG, JPEG, WEBP, GIF — detected from the bytes, not the name |
 | Rejected | empty, damaged, password-protected, unsupported, over-count, oversized |
+| `Content-Length` | required on a multipart request (`411` without it), so an oversized upload is refused before it is read |
+
+Every file is checked before the stream starts: PDFs and DOCX files are parsed,
+and images are fully decoded, so a damaged file is a `422` JSON error rather than
+a failure halfway through the stream.
 
 Document text is extracted with a bounded length (50,000 characters per file);
 a scanned PDF without text and images go to the vision model. The files are
@@ -94,18 +99,32 @@ Headers: `Content-Type: text/event-stream; charset=utf-8`,
 
 | Event | Data | Meaning |
 |---|---|---|
-| `activity` | `{stage, agent, agent_display_name, message, tool?, success?}` | Progress. `stage`: `planning`, `tool_started`, `tool_finished`, `reviewing`. Never prompts, arguments or private data. |
-| `text_delta` | `{text}` | Temporary fragment of the reply. The final `reply.content` is authoritative. |
-| `text_reset` | `{}` | Discard the streamed text so far. |
+| `activity` | `{stage, agent, agent_display_name, message, tool?, success?}` | Progress. `stage`: `planning`, `tool_started`, `tool_finished`, `agent_finished`, `reviewing`. One agent answers each turn, so `delegating` is never sent. Never prompts, arguments or private data. |
+| `text_delta` | `{text}` | The reply **while the model is still writing it**. Temporary: the final `reply.content` is authoritative. |
+| `text_reset` | `{}` | Discard the streamed text so far. Sent when the model's draft is not used (it looks something up first) or when the final reply differs from what was streamed. |
 | `: ping` | (comment) | Sent whenever 15 seconds pass without another event. |
 | `result` | the complete `AiChatTurnResponse` | Exactly one, on success. Last event. |
 | `error` | `{code, message, retryable, detail}` | Exactly one, on failure after the stream started. Last event. `detail` repeats `message`. |
+
+The text a client shows when `result` arrives - every `text_delta` since the
+last `text_reset` - is always exactly `reply.content`: if the final reply
+continues the live text, only the rest is sent; otherwise a `text_reset` comes
+first, then the final reply. A replayed turn sends the stored reply.
 
 A turn emits progress such as:
 
 ```text
 event: activity
 data: {"stage":"planning","agent":"chief_of_staff","agent_display_name":"Laura","message":"Reading your message"}
+
+event: text_delta
+data: {"text":"I found kongkon"}
+
+event: text_delta
+data: {"text":" (kongkon@gmail.com) in "}
+
+event: activity
+data: {"stage":"agent_finished","agent":"chief_of_staff","agent_display_name":"Laura","message":"Finished reading your request"}
 
 event: activity
 data: {"stage":"tool_started","agent":"chief_of_staff","agent_display_name":"Laura","message":"Checking your CRM and calendar","tool":"context_check"}
@@ -117,7 +136,7 @@ event: activity
 data: {"stage":"reviewing","agent":"chief_of_staff","agent_display_name":"Laura","message":"Preparing the reply"}
 
 event: text_delta
-data: {"text":"I found kongkon (kongkon@gmail.com) in "}
+data: {"text":"your CRM. Is this the person you mean?"}
 
 event: result
 data: {"schemaVersion":"1.0","turnId":"...","conversationId":"...","inReplyToMessageId":"...","reply":{...},"result":{...}}
@@ -158,10 +177,12 @@ Unchanged fields, plus an optional `customerId`:
 
 - the exact Main Backend customer id from the organizer-confirmed CRM match
   (a 24-character id) — never an email, name, provider id or a guess;
-- kept across clarification turns;
-- **only sent when `CHAT_EMIT_CUSTOMER_ID=true`** on the AI Backend. Turn it on
-  once the deployed Main Backend accepts `customerId` on task and meeting
-  drafts (it rejects unknown fields).
+- kept across clarification turns (it is also on `CLARIFICATION` draft payloads);
+- omitted when no existing Main Backend customer was confirmed — an ordinary
+  task without a customer is never blocked;
+- sent by default. Main Backend checks it against the organization and maps it
+  to the task/meeting `contactIds`. `CHAT_EMIT_CUSTOMER_ID=false` switches it
+  off for an older Main Backend that rejects unknown payload fields.
 
 ### `CRM_RECORD_UPDATE_PROPOSAL`
 
@@ -213,6 +234,15 @@ fingerprint covers the structured request (except `context.currentTime`),
 | Concurrent duplicate | waits for the first; never a second model run |
 | Same key, different input | `409` before any stream |
 | Failure or disconnect | nothing stored; a retry runs again |
+| Crashed attempt | its lease (`CHAT_LEASE_SECONDS`, 45 s) expires; a retry runs again |
+
+Storage, kept 7 days:
+
+- `REDIS_URL` set: Redis, shared by every replica on every host. Main Backend's
+  Redis can be reused; every key starts with `noltra-ai:idempotency:`. Each
+  check-then-write is one atomic Lua script.
+- `REDIS_URL` unset: SQLite on the data volume, shared by every process on that
+  host only. Use Redis as soon as replicas run on more than one host.
 
 ## 6. Errors before the stream
 
@@ -223,13 +253,14 @@ Bounded JSON `{code, message, retryable}`:
 | 400 | `INVALID_CHAT_REQUEST` (bad JSON, field, or multipart) | no |
 | 401 | `UNAUTHORIZED` | no |
 | 409 | `IDEMPOTENCY_CONFLICT` | no |
+| 411 | `LENGTH_REQUIRED` (multipart without `Content-Length`) | no |
 | 413 | `UPLOAD_TOO_LARGE` | no |
 | 415 | `UNSUPPORTED_FILE_TYPE` | no |
-| 422 | `INVALID_ATTACHMENT`, `CHAT_RESULT_INVALID`, `CHAT_RESULT_UNAVAILABLE` | no |
+| 422 | `INVALID_ATTACHMENT`, `CHAT_RESULT_INVALID`, `CHAT_RESULT_UNAVAILABLE`, `MODEL_REJECTED_REQUEST` (the model refused the message or a file; sending it again cannot work) | no |
 | 408 | `CHAT_TIMEOUT` | yes |
 | 429 | `RATE_LIMITED` | yes |
 | 500 | `INTERNAL_ERROR` | yes |
-| 503 | `MODEL_UNAVAILABLE` | yes |
+| 503 | `MODEL_UNAVAILABLE`, `IDEMPOTENCY_UNAVAILABLE` (Redis unreachable) | yes |
 
 After the stream started, the same codes arrive as one `error` event.
 
@@ -241,8 +272,11 @@ AI Backend:
 |---|---|---|
 | `BACKEND_API_URL` | — | Main Backend **host only**, e.g. `https://api.noltra.ai` (no `/api`) |
 | `AI_ACTIONS_SHARED_SECRET` | — | Shared with Main Backend |
-| `CHAT_EMIT_CUSTOMER_ID` | `false` | See §4 |
+| `CHAT_EMIT_CUSTOMER_ID` | `true` | See §4 |
 | `CHAT_LLM_TIMEOUT_SECONDS` | `25` | Model budget per turn |
+| `REDIS_URL` | — | Shared idempotency store (§5). Required when replicas run on more than one host |
+| `CHAT_REQUIRE_CONTENT_LENGTH` | `true` | `411` for a multipart request without `Content-Length` |
+| `CHAT_MAX_IMAGE_PIXELS` | `50000000` | Largest image decoded before a turn |
 
 Main Backend:
 

@@ -12,13 +12,15 @@ Concurrency is handled by a claim/lease row rather than an in-process lock:
 - a failed attempt releases its claim, and a crashed one's lease expires, so a
   retry can generate again.
 
-SQLite locking needs a local filesystem. Replicas on different hosts need a
-shared database (Redis/Postgres) behind this same interface.
+SQLite locking needs a local filesystem, so it is shared only by processes on
+one host. With `REDIS_URL` set, `RedisIdempotencyStore` (below) gives replicas on
+different hosts the same behaviour.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -27,7 +29,13 @@ from typing import Any, Literal
 
 from .config import settings
 
+logger = logging.getLogger(__name__)
+
 ClaimState = Literal["CLAIMED", "DONE", "BUSY", "CONFLICT"]
+
+
+class IdempotencyStoreUnavailable(RuntimeError):
+    """The shared store cannot be reached. Retryable: nothing was generated."""
 
 
 @dataclass(frozen=True)
@@ -134,3 +142,87 @@ class _Connection:
                 self._conn.execute("ROLLBACK" if exc_type else "COMMIT")
         finally:
             self._conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Redis: the same claim/lease semantics, shared by replicas on different hosts
+# ---------------------------------------------------------------------------
+
+# Each key is one hash {fingerprint, status, response, owner, lease}. Every
+# check-then-write runs inside one Lua script, so it is atomic across replicas.
+_CLAIM = """
+local h = redis.call('HMGET', KEYS[1], 'fingerprint', 'status', 'response', 'lease')
+local now = tonumber(ARGV[3])
+if not h[1] or (h[2] == 'PENDING' and h[1] == ARGV[1] and (tonumber(h[4]) or 0) < now) then
+  redis.call('DEL', KEYS[1])
+  redis.call('HSET', KEYS[1], 'fingerprint', ARGV[1], 'status', 'PENDING', 'owner', ARGV[2], 'lease', tostring(now + tonumber(ARGV[4])))
+  redis.call('PEXPIRE', KEYS[1], ARGV[5])
+  return {'CLAIMED'}
+end
+if h[1] ~= ARGV[1] then return {'CONFLICT'} end
+if h[2] == 'DONE' then return {'DONE', h[3]} end
+return {'BUSY'}
+"""
+
+_COMPLETE = """
+local h = redis.call('HMGET', KEYS[1], 'status', 'response')
+if h[1] == 'DONE' then return h[2] end
+if not h[1] then return ARGV[2] end
+redis.call('HSET', KEYS[1], 'status', 'DONE', 'response', ARGV[2], 'owner', ARGV[1])
+redis.call('HDEL', KEYS[1], 'lease')
+redis.call('PEXPIRE', KEYS[1], ARGV[3])
+return ARGV[2]
+"""
+
+_RELEASE = """
+local h = redis.call('HMGET', KEYS[1], 'owner', 'status')
+if h[1] == ARGV[1] and h[2] == 'PENDING' then redis.call('DEL', KEYS[1]) end
+return 0
+"""
+
+
+class RedisIdempotencyStore:
+    """`BriefingIdempotencyStore` semantics on Redis, for replicas on different
+    hosts (SQLite only shares state between processes on one host). Selected by
+    `REDIS_URL`; Main Backend's Redis can be reused - every key is prefixed."""
+
+    def __init__(self, client: Any, namespace: str, *, lease_seconds: float, ttl_seconds: float) -> None:
+        self._redis = client
+        self._prefix = f"{settings.redis_key_prefix}{namespace}:"
+        self._lease_ms = int(lease_seconds * 1000)
+        self._ttl_ms = int(ttl_seconds * 1000)
+        self._claim = client.register_script(_CLAIM)
+        self._complete = client.register_script(_COMPLETE)
+        self._release = client.register_script(_RELEASE)
+
+    @classmethod
+    def from_url(cls, url: str, namespace: str, **kwargs: float) -> "RedisIdempotencyStore":
+        import redis
+
+        client = redis.Redis.from_url(url, decode_responses=True, socket_timeout=5, socket_connect_timeout=5, health_check_interval=30)
+        return cls(client, namespace, **kwargs)
+
+    def _run(self, script: Any, key: str, *args: Any) -> Any:
+        from redis.exceptions import RedisError
+
+        try:
+            return script(keys=[self._prefix + key], args=list(args))
+        except RedisError as exc:
+            raise IdempotencyStoreUnavailable("The idempotency store is unavailable.") from exc
+
+    def claim(self, key: str, fingerprint: str, owner: str) -> Claim:
+        result = self._run(self._claim, key, fingerprint, owner, int(time.time() * 1000), self._lease_ms, self._ttl_ms)
+        if result[0] == "DONE":
+            return Claim("DONE", json.loads(result[1]))
+        return Claim(result[0])
+
+    def complete(self, key: str, owner: str, response: dict[str, Any]) -> dict[str, Any]:
+        body = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
+        return json.loads(self._run(self._complete, key, owner, body, self._ttl_ms))
+
+    def release(self, key: str, owner: str) -> None:
+        """Best effort: if Redis is unreachable the lease simply expires."""
+        try:
+            self._run(self._release, key, owner)
+        except IdempotencyStoreUnavailable:
+            logger.warning("Could not release an idempotency claim; its lease will expire.")

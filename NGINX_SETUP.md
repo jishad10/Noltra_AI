@@ -203,6 +203,7 @@ Finally, tell the Main Backend to use the new address for this AI service
 | `502 Bad Gateway` | Container is down or not on `127.0.0.1:8001` | `docker ps`, `curl 127.0.0.1:8001/health`, `docker logs noltra-ai` |
 | `504 Gateway Timeout` | A request took longer than `proxy_read_timeout` | Increase it in the config, then `sudo systemctl reload nginx` |
 | `413 Request Entity Too Large` | Request body is bigger than `client_max_body_size` | Raise it (e.g. `50M`) and reload |
+| `411 LENGTH_REQUIRED` from `/api/v1/ai/chat` | A multipart request reached the AI Backend without `Content-Length` (for example `proxy_request_buffering off` with a chunked client body) | Keep Nginx's default request buffering on this location; Main Backend always sends `Content-Length` |
 | Certbot: "Timeout during connect" / "unauthorized" | Port 80 is closed, DNS isn't ready yet, or Cloudflare proxy is on | Open port 80, wait for DNS, set Cloudflare to DNS only |
 | "Welcome to nginx" page | The default site still answers | Remove `/etc/nginx/sites-enabled/default` and reload |
 

@@ -898,12 +898,13 @@ class ChatContextIn(_ChatModel):
 
 
 class ChatRequesterIn(_ChatModel):
-    """The organizer this turn is for. Main Backend supplies it; its `userId` is the
-    only requester id sent to the customer/calendar context routes. Without it
-    those lookups are skipped and the turn is answered from the conversation."""
+    """The organizer this turn is for. Required: Main Backend derives it from the
+    persisted message sender (the authenticated JWT). Its `userId` is the only
+    requester id sent to the customer/calendar/CRM context routes - never one from
+    model output. `name` may be empty for a user without a first or last name."""
 
     user_id: str = Field(min_length=1, max_length=200)
-    name: str | None = Field(default=None, max_length=200)
+    name: str = Field(max_length=200)
 
 
 class AiChatTurnRequest(_ChatModel):
@@ -911,7 +912,7 @@ class AiChatTurnRequest(_ChatModel):
     turn_id: str = Field(min_length=1, max_length=300)
     idempotency_key: str = Field(min_length=1, max_length=500)
     organization_id: str = Field(min_length=1, max_length=200)
-    requester: ChatRequesterIn | None = None
+    requester: ChatRequesterIn
     conversation: ChatConversationIn
     message: ChatCurrentMessageIn
     recent_messages: list[ChatMessageIn] = Field(max_length=200)

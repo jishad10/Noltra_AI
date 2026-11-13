@@ -11,17 +11,20 @@ dependencies = [
     "langchain-openai>=1.6.0",
     "langgraph>=1.2.11",
     "openai>=3.3.1",
+    "pillow>=11.0",
     "pydantic-settings>=2.15.0",
     "pyjwt>=2.13.0",
     "pypdf>=6.21.4",
     "python-docx>=1.2.0",
     "python-multipart>=0.0.32",
+    "redis>=5.0",
     "tzdata>=2026.3",
     "uvicorn[standard]>=0.52.4",
 ]
 
 [dependency-groups]
 dev = [
+    "fakeredis[lua]>=2.26",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
 ]

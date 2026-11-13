@@ -69,7 +69,8 @@ from .chat_lookups import (
     warned_of_conflict,
 )
 from .config import settings
-from .llm import LLMClient, LLMRateLimitError, LLMTurn
+from .llm import LLMClient, LLMRateLimitError, LLMRequestRejected, LLMTurn
+from .partial_json import partial_string_field
 from .timeutils import resolve_to_utc_iso8601
 from .types import Attachment
 
@@ -458,12 +459,41 @@ HISTORY_TOOL_SPEC = {
 # ---------------------------------------------------------------------------
 
 
-async def _complete(llm_client: LLMClient, deadline: float, **kwargs: Any) -> LLMTurn | None:
+class _LiveReply:
+    """Streams the reply while the model is still writing it: the `reply` field of
+    its submit call, as `text_delta` events. Text from an attempt that is not used
+    (the model looks something up first, or only promised to) is withdrawn with
+    `text_reset` before the next attempt. The final reply is authoritative; the
+    transport reconciles what was shown with it."""
+
+    def __init__(self, sink: EventSink) -> None:
+        self._sink = sink
+        self._shown = ""
+
+    async def restart(self) -> None:
+        if self._shown:
+            self._shown = ""
+            await self._sink("text_reset", {})
+
+    async def on_tool_arguments(self, name: str, arguments: str) -> None:
+        if name != SUBMIT_TOOL:
+            return
+        reply = (partial_string_field(arguments, "reply") or "")[:_MAX_REPLY_CHARS]
+        if len(reply) > len(self._shown) and reply.startswith(self._shown):
+            delta, self._shown = reply[len(self._shown):], reply
+            await self._sink("text_delta", {"text": delta})
+
+
+async def _complete(llm_client: LLMClient, deadline: float, live: _LiveReply | None = None, **kwargs: Any) -> LLMTurn | None:
     remaining = deadline - asyncio.get_running_loop().time()
     if remaining <= 0:
         raise _timeout_error()
+    stream = getattr(llm_client, "stream_complete", None) if live is not None else None
     try:
-        return await asyncio.wait_for(llm_client.complete(**kwargs), timeout=remaining)
+        if stream is None:
+            return await asyncio.wait_for(llm_client.complete(**kwargs), timeout=remaining)
+        await live.restart()  # type: ignore[union-attr]
+        return await asyncio.wait_for(stream(**kwargs, on_tool_arguments=live.on_tool_arguments), timeout=remaining)  # type: ignore[union-attr]
     except asyncio.TimeoutError as exc:
         raise _timeout_error() from exc
     except LLMRateLimitError as exc:
@@ -471,6 +501,9 @@ async def _complete(llm_client: LLMClient, deadline: float, **kwargs: Any) -> LL
     except ValueError:
         logger.warning("Chat model returned unparseable output.")
         return None
+    except LLMRequestRejected as exc:
+        # Not retryable: the same request would be refused again.
+        raise ChatTurnError(422, "MODEL_REJECTED_REQUEST", "The chat model could not read this message or one of its files.", False) from exc
     except RuntimeError as exc:
         raise ChatTurnError(503, "MODEL_UNAVAILABLE", "The chat model is unavailable.", True) from exc
 
@@ -516,6 +549,7 @@ async def _model_turn(
         turn = await _complete(
             llm_client,
             deadline,
+            progress.live if progress is not None else None,
             system=_system_prompt(request, drafts, can_load, lookups=session is not None),
             messages=conversation_messages(request, older, attachments) + lookup_messages,
             tools=tools,
@@ -610,6 +644,19 @@ def _meeting_duration(draft: dict[str, Any] | None, raw: dict[str, Any]) -> int:
     return payload.get("durationMinutes", _DEFAULT_MEETING_MINUTES)
 
 
+def _meeting_title(who: list[str]) -> str:
+    """"Meeting with Amit", "Meeting with Amit and Sara", "Meeting with Amit, Sara and 2 others"."""
+    if len(who) == 1:
+        people = who[0]
+    elif len(who) == 2:
+        people = f"{who[0]} and {who[1]}"
+    elif len(who) == 3:
+        people = f"{who[0]}, {who[1]} and {who[2]}"
+    else:
+        people = f"{who[0]}, {who[1]} and {len(who) - 2} others"
+    return f"Meeting with {people}"[:200]
+
+
 def _meeting(
     request: dict[str, Any],
     draft: dict[str, Any] | None,
@@ -673,6 +720,9 @@ def _meeting(
     if invented:
         logger.info("Dropped invitee email(s) the organizer did not write: turnId=%s", request["turnId"])
 
+    if not payload.get("title") and (who := names or payload.get("invitees") or []):
+        # "Schedule a meeting with Amit" already says what the meeting is (contract §6).
+        payload["title"] = _meeting_title(who)
     questions: list[dict[str, Any]] = []
     if not payload.get("title"):
         questions.append(_question("meeting-title", "title", "What should the meeting be called?", "text"))
@@ -1049,9 +1099,11 @@ class _Progress:
     """Truthful, bounded progress for a streamed turn: who is working and what
     they are doing in plain words. Never prompts, arguments or private data."""
 
-    def __init__(self, request: dict[str, Any], sink: EventSink) -> None:
+    def __init__(self, request: dict[str, Any], sink: EventSink, *, live: bool = False) -> None:
         agent = request["conversation"]["selectedAgent"]
         self._agent, self._name, self._sink = str(agent["type"]).lower(), agent["name"], sink
+        # Only a streamed turn has someone watching: the JSON transport never streams.
+        self.live = _LiveReply(sink) if live else None
 
     async def emit(self, stage: str, message: str, **extra: Any) -> None:
         await self._sink("activity", activity(stage, self._agent, self._name, message, **extra))
@@ -1069,18 +1121,19 @@ async def run_chat_turn(
 ) -> dict[str, Any]:
     """`request` is the validated camelCase request body; returns the raw response body.
 
-    `context_client` (a BackendContextClient) enables CRM/calendar lookups when the
-    request names its requester; without either, the turn is answered from the
-    conversation alone. `attachments` are files uploaded with this message.
+    `context_client` (a BackendContextClient) enables CRM/calendar lookups, scoped
+    to the request's organization and `requester.userId`; without a client the
+    turn is answered from the conversation alone. `attachments` are files uploaded with this message.
     `on_event` receives progress events for a streamed turn; the result is the
     same with or without it."""
-    progress = _Progress(request, on_event or ignore_events)
+    progress = _Progress(request, on_event or ignore_events, live=on_event is not None)
     drafts = latest_drafts(request.get("pendingDrafts") or [])
     scope = LookupScope.from_request(request, context_client)
     await progress.emit("planning", "Reading your message")
     if attachments:
         await progress.emit("planning", f"Reading {len(attachments)} attached file{'s' if len(attachments) != 1 else ''}")
     args, older = await _model_turn(request, drafts, llm_client, history_loader, timeout, scope, attachments, progress)
+    await progress.emit("agent_finished", "Finished reading your request")
     prefetched = await _prefetch(scope, request, args, drafts, progress) if scope is not None else None
     await progress.emit("reviewing", "Preparing the reply")
     return assemble_turn(request, args, drafts, older, prefetched)

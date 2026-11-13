@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from itertools import count
 from typing import Any
 
@@ -40,10 +41,21 @@ class ScriptedLLM:
 
 class StreamingScriptedLLM(ScriptedLLM):
     """ScriptedLLM that also supports `stream_complete`, emitting each scripted turn's
-    content word by word the way a streaming provider would."""
+    content word by word, and each tool call's JSON arguments in small fragments,
+    the way a streaming provider would."""
 
-    async def stream_complete(self, *, system, messages, tools, on_text, force_tool=None) -> LLMTurn:
+    def __init__(self, script: list[LLMTurn], fragment: int = 7) -> None:
+        super().__init__(script)
+        self.fragment = fragment
+        self.streamed = 0
+
+    async def stream_complete(self, *, system, messages, tools, on_text=None, force_tool=None, on_tool_arguments=None) -> LLMTurn:
+        self.streamed += 1
         turn = await self.complete(system=system, messages=messages, tools=tools, force_tool=force_tool)
-        for word in turn.content.split(" ") if turn.content else []:
+        for word in turn.content.split(" ") if turn.content and on_text else []:
             await on_text(word + " ")
+        for call in turn.tool_calls if on_tool_arguments else []:
+            raw = json.dumps(call.arguments, ensure_ascii=False)
+            for end in range(self.fragment, len(raw) + self.fragment, self.fragment):
+                await on_tool_arguments(call.name, raw[:end])
         return turn

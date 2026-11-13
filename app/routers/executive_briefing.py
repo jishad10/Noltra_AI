@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
 from src.briefing_contract import BriefingContractError
+from src.briefing_idempotency import IdempotencyStoreUnavailable
 from src.config import settings
 from src.executive_briefing import (
     BriefingModelError,
@@ -85,7 +86,10 @@ async def generate_briefing(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + settings.briefing_wait_seconds
     while True:
-        claim = await asyncio.to_thread(store.claim, key, fingerprint, owner)
+        try:
+            claim = await asyncio.to_thread(store.claim, key, fingerprint, owner)
+        except IdempotencyStoreUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         if claim.state == "CONFLICT":
             raise HTTPException(status_code=409, detail="idempotencyKey was already used with a different briefing input.")
         if claim.state == "DONE":
@@ -116,7 +120,10 @@ async def generate_briefing(
         except Exception as exc:
             logger.exception("Executive briefing generation failed: %s", log_ctx)
             raise HTTPException(status_code=500, detail="Executive briefing generation failed.") from exc
-        stored = await asyncio.to_thread(store.complete, key, owner, response)
+        try:
+            stored = await asyncio.to_thread(store.complete, key, owner, response)
+        except IdempotencyStoreUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         completed = True
     finally:
         if not completed:

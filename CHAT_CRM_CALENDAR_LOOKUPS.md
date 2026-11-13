@@ -52,15 +52,18 @@ What changed in `POST /api/v1/ai/chat`, and what Main Backend needs to do.
 
 | Field | Type | Rules |
 |---|---|---|
-| `requester` | object, optional | The **logged-in Noltra user who is chatting with the AI** (the owner or team member sending this message). **Not a CRM customer.** |
+| `requester` | object, **required** | The **logged-in Noltra user who is chatting with the AI** (the owner or team member sending this message). **Not a CRM customer.** |
 | `requester.userId` | string, 1–200 chars, required inside `requester` | That user's id: the same user Main Backend already authenticated for this chat message (the JWT `sub`). It must be an **active** user of `organizationId`. It is used as `requesterUserId` on the internal context routes, which return this user's calendar and the organization's CRM. The model never supplies it. |
-| `requester.name` | string, optional, ≤200 chars | That user's display name. Used so the AI never treats the person chatting as a customer. |
+| `requester.name` | string, required (may be empty), ≤200 chars | That user's display name. Used so the AI never treats the person chatting as a customer. |
 
 > Customer ids (for example Kongkon's CRM record) are **never** sent by Main
 > Backend. The AI finds them itself by searching the CRM.
 
-- **Without `requester`:** the turn works exactly as before. No CRM or calendar
-  calls are made, and the AI says it can't check the CRM instead of guessing.
+- **Without `requester` (or without `requester.userId`):** the request is
+  rejected with `400 INVALID_CHAT_REQUEST` before any model or lookup work.
+- If Main Backend's internal routes are not configured on the AI Backend, no
+  CRM or calendar calls are made, and the AI says it can't check the CRM
+  instead of guessing.
 - `requester` is part of the idempotency fingerprint, so a retry with the same
   `idempotencyKey` must send the same `requester`.
 
@@ -256,6 +259,7 @@ Backend's HTTP timeout for `/ai/chat` should therefore be **at least 32s**.
    while Outlook showed as connected and default. Two `FAILED` test records
    titled "[AI test] Clash check - safe to delete" (Nov 14) were left behind
    and can be deleted.
-3. Tasks have no customer field, so a confirmed customer is written into
-   `description`. If you add a `customerId` field to tasks, the AI can fill it
-   directly.
+3. ~~Tasks have no customer field.~~ Resolved: Main Backend accepts
+   `customerId` on task and meeting drafts, and the AI now sends the confirmed
+   customer's id there (see [AI_CHAT_API.md](AI_CHAT_API.md) §4). The customer
+   is still also named in `description`/`agenda` for the organizer.

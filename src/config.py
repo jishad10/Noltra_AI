@@ -60,6 +60,13 @@ class Settings(BaseSettings):
     chat_wait_seconds: float = 30.0
     chat_history_timeout_seconds: float = 5.0
     chat_history_page_limit: int = 50
+    # Read-only CRM/calendar lookups during a chat turn (Customer and Calendar
+    # Context API). Only used when Main Backend sends `requester.userId`. Each
+    # lookup has its own HTTP timeout; a failed lookup falls back to asking.
+    chat_context_timeout_seconds: float = 5.0
+    chat_max_lookup_rounds: int = 3
+    chat_availability_buffer_minutes: int = 15
+    chat_availability_suggestion_limit: int = 5
 
     # Files uploaded to POST /api/v1/chat. The size limit is for the whole request and
     # matches client_max_body_size in NGINX_SETUP.md - raise them together.

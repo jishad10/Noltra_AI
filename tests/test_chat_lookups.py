@@ -1,0 +1,382 @@
+"""CRM and calendar grounding for POST /api/v1/ai/chat.
+
+Covers the Customer and Calendar Context API acceptance list as it applies to
+chat: requester/org ids come from Main Backend, a CRM match is always confirmed
+(even a single one), ambiguous matches are listed, free slots come only from
+Main Backend's suggestions, clashes are warned about, and any lookup failure
+falls back to asking.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+
+import httpx
+import pytest
+
+from app.deps import get_backend_context_client
+from app.main import app
+from src.backend_context import BackendContextClient, BackendContextError, parse_events, parse_suggestions
+from src.config import settings
+from src.llm import LLMTurn
+
+from .fakes import ScriptedLLM, tool_call
+from .test_ai_chat import ORG, Service, _meeting_draft, _ok, _request, _turn
+
+REQUESTER = {"userId": "6b0000000000000000000001", "name": "Business Owner"}
+AMIT = {"id": "c1", "name": "Amit Rahman", "email": "amit@acme.com", "company": "Acme Ltd.", "jobTitle": "CTO"}
+AMIT_2 = {"id": "c2", "name": "Amit Das", "email": "amit.das@globex.com", "company": "Globex"}
+AMIT_3 = {"id": "c3", "name": "Amit Sen", "company": "Initech"}
+CRM_QUESTION = (
+    "I found Amit Rahman (CTO, Acme Ltd., amit@acme.com) in your CRM. Is this the Amit you want to invite?"
+)
+
+
+class FakeContext:
+    configured = True
+
+    def __init__(self, customers=None, suggestions=None, events=None, fail=False, availability="AVAILABLE") -> None:
+        self.customers = customers or {}
+        self.suggestions = suggestions or []
+        self.events = events or []
+        self.fail = fail
+        self.availability = availability
+        self.calls: list[tuple] = []
+
+    def _check(self) -> None:
+        if self.fail:
+            raise BackendContextError(503, "down")
+
+    async def search_customers(self, org, requester, search, **kwargs):
+        self.calls.append(("search", org, requester, search))
+        self._check()
+        items = self.customers.get(search.lower(), [])
+        return {"items": items, "pagination": {"page": 1, "limit": 10, "total": len(items), "pages": 1}}
+
+    async def get_customer(self, org, requester, customer_id, **kwargs):
+        self.calls.append(("customer", org, requester, customer_id))
+        self._check()
+        return {"customer": {"contactId": customer_id, "profile": {"name": "Amit Rahman"}, "tasks": {"items": []}}}
+
+    async def list_calendar_events(self, org, requester, start, end, **kwargs):
+        self.calls.append(("events", org, requester, start, end))
+        self._check()
+        return {"items": self.events, "pagination": {"total": len(self.events)}}
+
+    async def get_availability(self, org, requester, start, end, timezone, **kwargs):
+        self.calls.append(("availability", org, requester, start, end, timezone, kwargs))
+        self._check()
+        return {
+            "dataAvailability": {"availability": "AVAILABLE"},
+            "availability": {"availability": self.availability, "suggestions": self.suggestions},
+        }
+
+
+@pytest.fixture
+def service(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "ai_actions_shared_secret", "gateway-secret")
+    svc = Service(tmp_path)
+    svc.context = FakeContext()
+    app.dependency_overrides[get_backend_context_client] = lambda: svc.context
+    yield svc
+    app.dependency_overrides.clear()
+
+
+def _meeting_turn(reply="Which details?", **meeting) -> LLMTurn:
+    return _turn("MEETING", reply, "CLARIFICATION", asked_fields=["invitees", "startsAt"], meeting={"title": "Meeting with Amit", **meeting})
+
+
+def _with_requester(content="Schedule a Zoom meeting with Amit tomorrow at 15:00", **overrides) -> dict:
+    return _request(content, requester=dict(REQUESTER), **overrides)
+
+
+# ---------------------------------------------------------------------------
+# Customer resolution
+# ---------------------------------------------------------------------------
+
+
+def test_single_crm_match_still_asks_for_confirmation(service):
+    service.context.customers = {"amit": [AMIT]}
+    service.llm = ScriptedLLM([_meeting_turn(platform="ZOOM", start_local_date="2026-10-18", start_local_time="15:00", invitees_without_email=["Amit"])])
+
+    body = _ok(service, _with_requester())
+
+    assert ("search", ORG, REQUESTER["userId"], "Amit") in service.context.calls
+    result = body["result"]
+    assert result["type"] == "CLARIFICATION"
+    assert "invitees" not in result["draft"]["payload"]  # not used before the organizer confirms
+    [question] = [q for q in result["questions"] if q["field"] == "invitees"]
+    assert question == {
+        "id": "invitee-crm-amit",
+        "field": "invitees",
+        "question": CRM_QUESTION,
+        "inputType": "choice",
+        "required": True,
+        "options": [{"label": "Yes, invite Amit Rahman", "value": "amit@acme.com"}, {"label": "No, someone else", "value": "NONE"}],
+    }
+    assert body["reply"]["content"] == CRM_QUESTION  # the model never saw the match, so its reply is replaced
+
+
+def test_several_crm_matches_are_listed_for_the_organizer_to_choose(service):
+    service.context.customers = {"amit": [AMIT, AMIT_2, AMIT_3]}
+    service.llm = ScriptedLLM([_meeting_turn(platform="ZOOM", start_local_date="2026-10-18", start_local_time="15:00", invitees_without_email=["Amit"])])
+
+    [question] = [q for q in _ok(service, _with_requester())["result"]["questions"] if q["field"] == "invitees"]
+
+    assert question["inputType"] == "choice"
+    assert "1) Amit Rahman (CTO, Acme Ltd., amit@acme.com)" in question["question"]
+    assert "2) Amit Das (Globex, amit.das@globex.com)" in question["question"]
+    assert "3) Amit Sen (Initech) - no email on file" in question["question"]
+    assert [o["value"] for o in question["options"]] == ["amit@acme.com", "amit.das@globex.com", "NONE"]
+
+
+def test_no_crm_match_asks_for_the_email(service):
+    service.llm = ScriptedLLM([_meeting_turn(platform="ZOOM", start_local_date="2026-10-18", start_local_time="15:00", invitees_without_email=["Amit"])])
+
+    [question] = [q for q in _ok(service, _with_requester())["result"]["questions"] if q["field"] == "invitees"]
+
+    assert question["id"] == "invitee-email-amit"
+    assert question["inputType"] == "email"
+    assert question["question"].startswith("I couldn't find Amit in your CRM.")
+
+
+def _draft_offering_amit() -> dict:
+    draft = _meeting_draft(platform="ZOOM", startsAt="2026-10-18T09:00:00.000Z")
+    draft["questions"] = [{"id": "invitee-crm-amit", "field": "invitees", "question": CRM_QUESTION, "inputType": "choice", "required": True}]
+    return draft
+
+
+def test_confirmed_crm_match_becomes_the_invitee(service):
+    service.llm = ScriptedLLM([_turn("MEETING", "The meeting proposal is ready for your review.", "PROPOSAL",
+                                     draft_ref="chat-draft-meeting-001", meeting={"invitee_emails": ["amit@acme.com"]})])
+
+    body = _ok(service, _with_requester("Yes, that's him", pendingDrafts=[_draft_offering_amit()]))
+
+    assert body["result"]["type"] == "MEETING_PROPOSAL"
+    assert body["result"]["proposal"]["invitees"] == ["amit@acme.com"]
+    assert "ready for your review" in body["reply"]["content"]
+
+
+def test_crm_email_never_offered_to_the_organizer_is_dropped(service):
+    # The model copied an address from a lookup without asking: not grounded.
+    service.llm = ScriptedLLM([_turn("MEETING", "Ready.", "PROPOSAL", meeting={
+        "title": "Meeting with Amit", "platform": "ZOOM", "start_local_date": "2026-10-18", "start_local_time": "15:00",
+        "invitee_emails": ["amit@acme.com"]})])
+
+    result = _ok(service, _with_requester())["result"]
+
+    assert result["type"] == "CLARIFICATION"
+    assert "invitees" not in result["draft"]["payload"]
+
+
+def test_none_of_these_skips_the_crm_and_asks_for_the_email(service):
+    service.context.customers = {"amit": [AMIT]}
+    service.llm = ScriptedLLM([_meeting_turn(draft_ref="chat-draft-meeting-001", invitees_not_in_crm=["Amit"])])
+
+    result = _ok(service, _with_requester("No, a different Amit", pendingDrafts=[_draft_offering_amit()]))["result"]
+
+    assert not [c for c in service.context.calls if c[0] == "search"]
+    assert [q["id"] for q in result["questions"]] == ["invitee-email-amit"]
+
+
+def test_without_requester_no_lookup_is_made(service):
+    service.context.customers = {"amit": [AMIT]}
+    service.llm = ScriptedLLM([_meeting_turn(platform="ZOOM", start_local_date="2026-10-18", start_local_time="15:00", invitees_without_email=["Amit"])])
+
+    result = _ok(service, _request("Schedule a Zoom meeting with Amit tomorrow at 15:00"))["result"]
+
+    assert service.context.calls == []
+    assert [q["question"] for q in result["questions"]] == ["What email address should be used to invite Amit?"]
+    assert "search_customers" not in str(service.llm.calls[0]["tools"])
+
+
+def test_lookup_failure_falls_back_to_asking(service):
+    service.context.fail = True
+    service.llm = ScriptedLLM([_meeting_turn(platform="ZOOM", start_local_date="2026-10-18", invitees_without_email=["Amit"])])
+
+    result = _ok(service, _with_requester())["result"]
+
+    assert [q["question"] for q in result["questions"]] == [
+        "What time on October 18, 2026 should the meeting start?",
+        "What email address should be used to invite Amit?",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Calendar
+# ---------------------------------------------------------------------------
+
+
+def test_date_without_time_offers_only_suggested_free_slots(service):
+    service.context.suggestions = [
+        {"startsAt": "2026-10-18T04:00:00.000Z", "endsAt": "2026-10-18T04:30:00.000Z"},
+        {"startsAt": "2026-10-18T09:00:00.000Z", "endsAt": "2026-10-18T09:30:00.000Z"},
+    ]
+    service.llm = ScriptedLLM([_meeting_turn(platform="ZOOM", start_local_date="2026-10-18", invitee_emails=[])])
+
+    result = _ok(service, _with_requester("Schedule a Zoom meeting tomorrow"))["result"]
+
+    [call] = [c for c in service.context.calls if c[0] == "availability"]
+    assert call[3] == datetime.fromisoformat("2026-10-18T00:00:00+06:00")  # local day in the organizer's timezone
+    assert call[5] == "Asia/Dhaka"
+    [question] = result["questions"]
+    assert question["id"] == "meeting-start-time"
+    assert question["inputType"] == "choice"
+    assert question["question"] == "On October 18, 2026 you're free at 10:00 AM and 3:00 PM (Asia/Dhaka). Which time should the meeting start?"
+    assert question["options"] == [
+        {"label": "10:00 AM–10:30 AM", "value": "2026-10-18 10:00"},
+        {"label": "3:00 PM–3:30 PM", "value": "2026-10-18 15:00"},
+    ]
+
+
+def test_unavailable_calendar_is_not_treated_as_free(service):
+    service.context.availability = "UNAVAILABLE"
+    service.llm = ScriptedLLM([_meeting_turn(platform="ZOOM", start_local_date="2026-10-18")])
+
+    [question] = _ok(service, _with_requester("Schedule a Zoom meeting tomorrow"))["result"]["questions"]
+
+    assert question["inputType"] == "datetime"
+    assert question["question"] == "What time on October 18, 2026 should the meeting start?"
+
+
+def test_clashing_time_is_held_back_with_free_alternatives(service):
+    service.context.events = [{"title": "Board review", "startTime": "2026-10-18T08:30:00.000Z", "endTime": "2026-10-18T09:30:00.000Z"}]
+    service.context.suggestions = [{"startsAt": "2026-10-18T04:00:00.000Z", "endsAt": "2026-10-18T04:30:00.000Z"}]
+    service.llm = ScriptedLLM([_meeting_turn(platform="ZOOM", start_local_date="2026-10-18", start_local_time="15:00", invitee_emails=[])])
+
+    result = _ok(service, _with_requester("Schedule a Zoom meeting tomorrow at 3pm"))["result"]
+
+    assert result["type"] == "CLARIFICATION"
+    assert "startsAt" not in result["draft"]["payload"]
+    [question] = result["questions"]
+    assert question["id"] == "meeting-start-conflict"
+    assert question["question"].startswith('You already have "Board review" from 2:30 PM–3:30 PM on October 18, 2026, which overlaps 3:00 PM.')
+    assert "You're free that day at 10:00 AM." in question["question"]
+    assert question["options"][-1] == {"label": "Keep 3:00 PM anyway", "value": "keep 2026-10-18 15:00"}
+
+
+def test_organizer_can_keep_a_clashing_time_after_the_warning(service):
+    service.context.events = [{"title": "Board review", "startTime": "2026-10-18T08:30:00.000Z", "endTime": "2026-10-18T09:30:00.000Z"}]
+    draft = _meeting_draft(platform="ZOOM")
+    draft["questions"] = [{"id": "meeting-start-conflict", "field": "startsAt", "question": "You already have ...", "inputType": "choice"}]
+    service.llm = ScriptedLLM([_turn("MEETING", "The meeting proposal is ready for your review.", "PROPOSAL", draft_ref="chat-draft-meeting-001",
+                                     meeting={"start_local_date": "2026-10-18", "start_local_time": "15:00", "keep_conflicting_time": True})])
+
+    result = _ok(service, _with_requester("Keep 3pm anyway", pendingDrafts=[draft]))["result"]
+
+    assert result["type"] == "MEETING_PROPOSAL"
+    assert result["proposal"]["startsAt"] == "2026-10-18T09:00:00.000Z"
+
+
+def test_keep_flag_without_a_prior_warning_is_ignored(service):
+    service.context.events = [{"title": "Board review", "startTime": "2026-10-18T08:30:00.000Z", "endTime": "2026-10-18T09:30:00.000Z"}]
+    service.llm = ScriptedLLM([_meeting_turn(platform="ZOOM", start_local_date="2026-10-18", start_local_time="15:00", keep_conflicting_time=True)])
+
+    result = _ok(service, _with_requester("Schedule a Zoom meeting tomorrow at 3pm"))["result"]
+
+    assert [q["id"] for q in result["questions"]] == ["meeting-start-conflict"]
+
+
+def test_free_time_produces_a_proposal(service):
+    service.llm = ScriptedLLM([_turn("MEETING", "The meeting proposal is ready for your review.", "PROPOSAL", meeting={
+        "title": "Sync", "platform": "ZOOM", "start_local_date": "2026-10-18", "start_local_time": "15:00"})])
+
+    result = _ok(service, _with_requester("Schedule a Zoom sync tomorrow at 3pm"))["result"]
+
+    assert result["type"] == "MEETING_PROPOSAL"
+    assert sorted(c[0] for c in service.context.calls) == ["availability", "events"]
+
+
+# ---------------------------------------------------------------------------
+# Model lookups
+# ---------------------------------------------------------------------------
+
+
+def test_model_can_search_the_crm_and_sees_the_results(service):
+    service.context.customers = {"acme": [AMIT]}
+    service.llm = ScriptedLLM([
+        LLMTurn(content=None, tool_calls=[tool_call("search_customers", {"query": "Acme"})]),
+        _turn("CHAT", "I found Amit Rahman (CTO at Acme Ltd.). Is that who you mean?"),
+    ])
+
+    body = _ok(service, _with_requester("What's going on with Acme?"))
+
+    assert body["result"] == {"type": "MESSAGE"}
+    first, second = service.llm.calls
+    assert first["force_tool"] is None
+    assert "search_customers" in str(first["tools"])
+    assert "CRM and calendar lookups" in first["system"]
+    tool_message = second["messages"][-1]
+    assert tool_message["role"] == "tool" and "amit@acme.com" in tool_message["content"]
+    assert "confirm which customer" in tool_message["content"]
+
+
+def test_customer_context_only_loads_ids_a_search_returned(service):
+    service.llm = ScriptedLLM([
+        LLMTurn(content=None, tool_calls=[tool_call("get_customer_context", {"customer_id": "made-up"})]),
+        _turn("CHAT", "I couldn't load that customer."),
+    ])
+
+    _ok(service, _with_requester("Tell me about customer made-up"))
+
+    assert not [c for c in service.context.calls if c[0] == "customer"]
+    assert "Only a customer id returned by search_customers" in service.llm.calls[1]["messages"][-1]["content"]
+
+
+def test_lookup_rounds_are_bounded(service, monkeypatch):
+    monkeypatch.setattr(settings, "chat_max_lookup_rounds", 2)
+    search = LLMTurn(content=None, tool_calls=[tool_call("search_customers", {"query": "x"})])
+    service.llm = ScriptedLLM([search, search, _turn()])
+
+    _ok(service, _with_requester("Hi"))
+
+    assert service.llm.calls[2]["force_tool"] == "submit_chat_turn"
+    assert len(service.llm.calls[2]["tools"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# HTTP client
+# ---------------------------------------------------------------------------
+
+
+def test_client_sends_secret_requester_and_bounded_params():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"items": [], "pagination": {"total": 0}})
+
+    client = BackendContextClient(base_url="https://main.test", secret="s3cret", transport=httpx.MockTransport(handler))
+    asyncio.run(client.search_customers("org/1", "user-1", "Acme", limit=500))
+    start, end = datetime.fromisoformat("2026-10-18T00:00:00+06:00"), datetime.fromisoformat("2026-10-19T00:00:00+06:00")
+    asyncio.run(client.get_availability("org1", "user-1", start, end, "Asia/Dhaka", duration_minutes=5))
+
+    search, availability = seen
+    assert search.headers["x-ai-actions-secret"] == "s3cret"
+    assert search.url.raw_path.split(b"?")[0] == b"/api/v1/ai-internal/organizations/org%2F1/customers"
+    assert search.url.params["requesterUserId"] == "user-1"
+    assert search.url.params["limit"] == "100"
+    assert availability.url.params["from"] == "2026-10-17T18:00:00.000Z"
+    assert availability.url.params["suggestionDurationMinutes"] == "15"
+    assert availability.url.params["timezone"] == "Asia/Dhaka"
+
+
+def test_client_errors_carry_only_the_status():
+    client = BackendContextClient(base_url="https://main.test", secret="s", transport=httpx.MockTransport(lambda r: httpx.Response(401, json={"message": "nope"})))
+
+    with pytest.raises(BackendContextError) as error:
+        asyncio.run(client.search_customers("org", "user", "Acme"))
+
+    assert error.value.status == 401
+
+
+def test_parsers_ignore_what_they_cannot_read():
+    assert parse_suggestions({"availability": {"availability": "UNAVAILABLE", "suggestions": []}}) is None
+    assert parse_suggestions({"availability": {"availability": "AVAILABLE", "suggestions": [{"start": "bad"}, {"start": "2026-10-18T04:00:00Z"}]}})[0][0].hour == 4
+    events = parse_events({"items": [
+        {"title": "A", "startTime": "2026-10-18T04:00:00Z", "endTime": "2026-10-18T05:00:00Z"},
+        {"title": "B", "startTime": "2026-10-18T04:00:00Z", "endTime": "2026-10-18T05:00:00Z", "status": "CANCELLED"},
+        {"title": "C", "start": {"dateTime": "2026-10-18T06:00:00Z"}, "end": {"dateTime": "2026-10-18T07:00:00Z"}},
+    ]})
+    assert [e.title for e in events] == ["A", "C"]

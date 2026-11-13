@@ -961,11 +961,21 @@ class ChatContextIn(_ChatModel):
         return value
 
 
+class ChatRequesterIn(_ChatModel):
+    """The organizer this turn is for. Main Backend supplies it; its `userId` is the
+    only requester id sent to the customer/calendar context routes. Without it
+    those lookups are skipped and the turn is answered from the conversation."""
+
+    user_id: str = Field(min_length=1, max_length=200)
+    name: str | None = Field(default=None, max_length=200)
+
+
 class AiChatTurnRequest(_ChatModel):
     schema_version: Literal["1.0"]
     turn_id: str = Field(min_length=1, max_length=300)
     idempotency_key: str = Field(min_length=1, max_length=500)
     organization_id: str = Field(min_length=1, max_length=200)
+    requester: ChatRequesterIn | None = None
     conversation: ChatConversationIn
     message: ChatCurrentMessageIn
     recent_messages: list[ChatMessageIn] = Field(max_length=200)

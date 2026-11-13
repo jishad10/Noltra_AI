@@ -4,6 +4,7 @@ from fastapi import Request
 
 from src.agent_catalog import AgentCatalogStore
 from src.agents import AgentRunner
+from src.backend_context import BackendContextClient
 from src.briefing_idempotency import BriefingIdempotencyStore, ChatIdempotencyStore
 from src.chat_history import fetch_older_messages
 from src.chat_turn import HistoryLoader
@@ -38,6 +39,11 @@ def get_chat_store(request: Request) -> ChatIdempotencyStore:
 
 def get_chat_history_loader() -> HistoryLoader:
     return fetch_older_messages
+
+
+def get_backend_context_client() -> BackendContextClient | None:
+    client = BackendContextClient()
+    return client if client.configured else None
 
 
 def get_registry(request: Request) -> ToolRegistry:

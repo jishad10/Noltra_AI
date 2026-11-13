@@ -16,7 +16,7 @@ from src.chat_turn import ChatTurnError, chat_fingerprint, run_chat_turn
 from src.config import settings
 
 from ..auth import ai_service_secret_scheme
-from ..deps import get_chat_history_loader, get_chat_store, get_llm_client
+from ..deps import get_backend_context_client, get_chat_history_loader, get_chat_store, get_llm_client
 from ..schemas import AiChatTurnRequest, AiChatTurnResponse, ChatErrorOut
 
 logger = logging.getLogger(__name__)
@@ -84,10 +84,13 @@ async def chat_turn(
     llm_client=Depends(get_llm_client),
     store=Depends(get_chat_store),
     history_loader=Depends(get_chat_history_loader),
+    context_client=Depends(get_backend_context_client),
 ) -> Any:
     """AI Chat contract: returns a reply plus one `MESSAGE`, `CLARIFICATION`,
     `TASK_PROPOSAL`, or `MEETING_PROPOSAL` result as raw JSON. Never creates a
     task or meeting, never calls analyze-source, and never writes to Main Backend.
+    When `requester.userId` is sent, it reads customers and calendar availability
+    from Main Backend's internal context routes to ground the reply.
 
     Idempotent per `organizationId` + `idempotencyKey`: an identical replay - or a
     concurrent duplicate - returns the first stored response; a changed input is
@@ -119,7 +122,7 @@ async def chat_turn(
         if llm_client is None or not getattr(llm_client, "configured", True):
             raise ChatTurnError(503, "MODEL_UNAVAILABLE", "The chat model is not configured.", True)
         try:
-            response = await run_chat_turn(request, llm_client, timeout=settings.chat_llm_timeout_seconds, history_loader=history_loader)
+            response = await run_chat_turn(request, llm_client, timeout=settings.chat_llm_timeout_seconds, history_loader=history_loader, context_client=context_client)
             AiChatTurnResponse.model_validate(response)
         except ChatTurnError:
             raise

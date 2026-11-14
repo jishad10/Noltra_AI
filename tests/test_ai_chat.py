@@ -605,3 +605,99 @@ def test_a_meeting_with_no_known_attendee_still_asks_for_a_title(service):
     result = _ok(service, _request("Set up a Zoom meeting"))["result"]
 
     assert "title" in [q["field"] for q in result["questions"]]
+
+
+# ---------------------------------------------------------------------------
+# A date or time given in one turn is kept on the next
+# ---------------------------------------------------------------------------
+
+
+def _pending(result: dict, revision: int = 1) -> dict:
+    """The pending draft Main Backend stores from a CLARIFICATION result and sends back."""
+    draft = result["draft"]
+    return {"id": draft["id"], "kind": draft["kind"], "status": "NEEDS_CLARIFICATION", "revision": revision,
+            "payload": draft["payload"], "questions": result["questions"]}
+
+
+def _next(content: str, drafts: list[dict], key: str) -> dict:
+    return _request(content, pendingDrafts=drafts, idempotencyKey=key, turnId=key)
+
+
+def test_a_meeting_date_survives_a_turn_that_does_not_repeat_it(service):
+    # The screenshot: "...meeting with monir hossaing in november 16", then "i want to say monir hossain".
+    service.llm = ScriptedLLM([
+        _turn("MEETING", "When?", "CLARIFICATION", meeting={"invitees_without_email": ["Monir Hossaing"], "start_local_date": "2026-11-16"}),
+        _turn("MEETING", "Which time?", "CLARIFICATION", draft_ref="chat-draft-meeting-" + MESSAGE_ID, meeting={"invitees_without_email": ["Monir Hossain"]}),
+    ])
+    first = _ok(service, _request("could you please schedule a meeting with monir hossaing in november 16"))["result"]
+    assert [q["question"] for q in first["questions"] if q["field"] == "startsAt"] == ["What time on November 16, 2026 should the meeting start?"]
+
+    second = _ok(service, _next("i want to say monir hossain", [_pending(first)], "turn-2"))["result"]
+
+    assert second["draft"]["id"] == first["draft"]["id"]
+    assert [q["question"] for q in second["questions"] if q["field"] == "startsAt"] == ["What time on November 16, 2026 should the meeting start?"]
+    assert '"startsAtSoFar": {"localDate": "2026-11-16"}' in service.llm.calls[1]["system"]  # the model is told too
+
+
+def test_a_time_given_later_completes_the_remembered_date(service):
+    service.llm = ScriptedLLM([
+        _turn("MEETING", "When?", "CLARIFICATION", meeting={"platform": "ZOOM", "invitee_emails": ["amit@example.com"], "start_local_date": "2026-11-16"}),
+        _turn("MEETING", "Ready.", "PROPOSAL", draft_ref="chat-draft-meeting-" + MESSAGE_ID, meeting={"start_local_time": "15:00"}),
+    ])
+    first = _ok(service, _request("Zoom meeting with amit@example.com on November 16"))["result"]
+
+    second = _ok(service, _next("at 3 pm", [_pending(first)], "turn-2"))["result"]
+
+    assert second["type"] == "MEETING_PROPOSAL"
+    assert second["proposal"]["startsAt"] == "2026-11-16T09:00:00.000Z"  # 3 PM in Asia/Dhaka
+
+
+def test_a_time_given_first_waits_for_its_date(service):
+    service.llm = ScriptedLLM([
+        _turn("MEETING", "Which day?", "CLARIFICATION", meeting={"platform": "ZOOM", "invitee_emails": ["amit@example.com"], "start_local_time": "15:00"}),
+        _turn("MEETING", "Ready.", "PROPOSAL", draft_ref="chat-draft-meeting-" + MESSAGE_ID, meeting={"start_local_date": "2026-11-20"}),
+    ])
+    first = _ok(service, _request("Zoom meeting with amit@example.com at 3 pm"))["result"]
+    assert [q["question"] for q in first["questions"] if q["field"] == "startsAt"] == ["Which date should the meeting start at 3:00 PM?"]
+
+    second = _ok(service, _next("on Friday the 20th", [_pending(first)], "turn-2"))["result"]
+
+    assert second["proposal"]["startsAt"] == "2026-11-20T09:00:00.000Z"
+
+
+def test_moving_a_meeting_to_another_day_keeps_its_time(service):
+    draft = _meeting_draft(platform="ZOOM", startsAt="2026-11-16T09:00:00.000Z", invitees=["amit@example.com"])
+    draft["questions"] = []
+    service.llm = ScriptedLLM([_turn("MEETING", "Ready.", "PROPOSAL", draft_ref=draft["id"], meeting={"start_local_date": "2026-11-20"})])
+
+    result = _ok(service, _request("move it to Friday", pendingDrafts=[draft]))["result"]
+
+    assert result["proposal"]["startsAt"] == "2026-11-20T09:00:00.000Z"
+
+
+def test_a_task_due_date_is_not_dropped_when_the_next_turn_omits_it(service):
+    service.llm = ScriptedLLM([
+        _turn("TASK", "What time?", "CLARIFICATION", task={"title": "Prepare proposal for Monir", "due_local_date": "2026-11-20"}),
+        _turn("TASK", "Which time?", "CLARIFICATION", draft_ref="chat-draft-task-" + MESSAGE_ID, task={"title": "Prepare proposal for Monir Hossain"}),
+        _turn("TASK", "Ready.", "PROPOSAL", draft_ref="chat-draft-task-" + MESSAGE_ID, task={"due_local_time": "15:00"}),
+    ])
+    first = _ok(service, _request("He wants a proposal by Friday"))["result"]
+    second = _ok(service, _next("I mean Monir Hossain", [_pending(first)], "turn-2"))["result"]
+
+    assert second["type"] == "CLARIFICATION"
+    assert [q["question"] for q in second["questions"]] == ["What time on November 20, 2026 is the task due?"]
+
+    third = _ok(service, _next("at 3 pm", [_pending(second, revision=2)], "turn-3"))["result"]
+    assert third["type"] == "TASK_PROPOSAL" and third["proposal"]["dueDate"] == "2026-11-20T09:00:00.000Z"
+
+
+def test_the_calendar_lists_five_weeks_with_day_offsets():
+    from datetime import date
+
+    from src.chat_turn import _calendar
+
+    lines = _calendar(date(2026, 11, 14)).splitlines()  # a Saturday
+    assert lines[0] == "- this week: Sat 2026-11-14 (+0, today), Sun 2026-11-15 (+1, tomorrow)"
+    assert lines[1].startswith("- next week: Mon 2026-11-16 (+2)")
+    assert "Sat 2026-11-28 (+14)" in lines[2] and "Wed 2026-11-25 (+11)" in lines[2]
+    assert lines[-1].endswith("Fri 2026-12-18 (+34)")

@@ -71,6 +71,35 @@ CRM_QUESTION_PREFIX = "invitee-crm-"
 CONFLICT_QUESTION_ID = "meeting-start-conflict"
 NONE_OF_THESE = "NONE"
 
+# A draft stores only a complete `startsAt` / `dueDate`, so a date given without a
+# time (or a time without a date) is remembered in the id of the question that
+# asks for the rest - Main Backend keeps questions unchanged with the draft and
+# sends them back on the next turn: "meeting-start-time--on-2026-11-16".
+_MOMENT_ID_RE = re.compile(r"--on-(\d{4}-\d{2}-\d{2})|--at-(\d{2})-(\d{2})")
+
+
+def moment_id(base: str, local_date: str | None = None, local_time: str | None = None) -> str:
+    parts = [base]
+    if local_date:
+        parts.append(f"on-{local_date}")
+    if local_time:
+        parts.append(f"at-{local_time[:5].replace(':', '-')}")
+    return "--".join(parts)
+
+
+def remembered_moment(draft: dict[str, Any] | None, field_name: str) -> tuple[str | None, str | None]:
+    """The (local date, local time) a draft's open question for `field_name` remembers."""
+    local_date = local_time = None
+    for question in (draft or {}).get("questions") or []:
+        if not isinstance(question, dict) or question.get("field") != field_name:
+            continue
+        for match in _MOMENT_ID_RE.finditer(str(question.get("id") or "")):
+            if match.group(1):
+                local_date = clean_local_date(match.group(1)) or local_date
+            elif 0 <= int(match.group(2)) < 24 and 0 <= int(match.group(3)) < 60:
+                local_time = f"{match.group(2)}:{match.group(3)}"
+    return local_date, local_time
+
 _SEARCH_LIMIT = 10
 _MAX_CHOICES = 6
 _MAX_CALLS_PER_ROUND = 4
@@ -418,11 +447,12 @@ def _slot_options(local_date: str, slots: list[tuple[datetime, datetime | None]]
 
 def slots_question(day: DaySlots, timezone: str, duration: int) -> dict[str, Any]:
     when = human_date(day.local_date)
+    question_id = moment_id("meeting-start-time", day.local_date)
     if not day.slots:
-        return _q("meeting-start-time", "startsAt", f"I couldn't find a free {duration}-minute slot on {when} within your business hours. What time should the meeting start?", "datetime")
+        return _q(question_id, "startsAt", f"I couldn't find a free {duration}-minute slot on {when} within your business hours. What time should the meeting start?", "datetime")
     times = _join([_time_label(s, timezone) for s, _ in day.slots])
     return _q(
-        "meeting-start-time",
+        question_id,
         "startsAt",
         f"On {when} you're free at {times} ({timezone}). Which time should the meeting start?",
         "choice",
@@ -440,7 +470,7 @@ def conflict_question(conflict: BusyEvent, local_date: str, local_time: str, tim
         options = _slot_options(day.local_date, day.slots, timezone)
     text += f' Which time should the meeting start? Or reply "keep {human_time(local_time)}" to keep it anyway.'
     options.append({"label": f"Keep {human_time(local_time)} anyway", "value": f"keep {local_date} {local_time}"})
-    return _q(CONFLICT_QUESTION_ID, "startsAt", text, "choice", options)
+    return _q(moment_id(CONFLICT_QUESTION_ID, local_date), "startsAt", text, "choice", options)
 
 
 _PUBLIC_KEYS = ("id", "field", "question", "inputType", "required", "options")
@@ -472,7 +502,9 @@ def offered_crm_matches(draft: dict[str, Any] | None) -> bool:
 
 
 def warned_of_conflict(draft: dict[str, Any] | None) -> bool:
-    return bool(draft) and any(isinstance(q, dict) and q.get("id") == CONFLICT_QUESTION_ID for q in draft.get("questions") or [])
+    return bool(draft) and any(
+        isinstance(q, dict) and str(q.get("id") or "").split("--", 1)[0] == CONFLICT_QUESTION_ID for q in draft.get("questions") or []
+    )
 
 
 # ---------------------------------------------------------------------------

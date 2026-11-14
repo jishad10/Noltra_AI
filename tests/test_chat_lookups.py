@@ -252,7 +252,7 @@ def test_date_without_time_offers_only_suggested_free_slots(service):
     assert call[3] == datetime.fromisoformat("2026-10-18T00:00:00+06:00")  # local day in the organizer's timezone
     assert call[5] == "Asia/Dhaka"
     [question] = result["questions"]
-    assert question["id"] == "meeting-start-time"
+    assert question["id"] == "meeting-start-time--on-2026-10-18"  # the date is remembered with the draft
     assert question["inputType"] == "choice"
     assert question["question"] == "On October 18, 2026 you're free at 10:00 AM and 3:00 PM (Asia/Dhaka). Which time should the meeting start?"
     assert question["options"] == [
@@ -281,7 +281,7 @@ def test_clashing_time_is_held_back_with_free_alternatives(service):
     assert result["type"] == "CLARIFICATION"
     assert "startsAt" not in result["draft"]["payload"]
     [question] = result["questions"]
-    assert question["id"] == "meeting-start-conflict"
+    assert question["id"] == "meeting-start-conflict--on-2026-10-18"
     assert question["question"].startswith('You already have "Board review" from 2:30 PM–3:30 PM on October 18, 2026, which overlaps 3:00 PM.')
     assert "You're free that day at 10:00 AM." in question["question"]
     assert question["options"][-1] == {"label": "Keep 3:00 PM anyway", "value": "keep 2026-10-18 15:00"}
@@ -306,7 +306,7 @@ def test_keep_flag_without_a_prior_warning_is_ignored(service):
 
     result = _ok(service, _with_requester("Schedule a Zoom meeting tomorrow at 3pm"))["result"]
 
-    assert [q["id"] for q in result["questions"]] == ["meeting-start-conflict"]
+    assert [q["id"] for q in result["questions"]] == ["meeting-start-conflict--on-2026-10-18"]
 
 
 def test_free_time_produces_a_proposal(service):
@@ -528,3 +528,31 @@ def test_customer_confirmed_for_a_task_is_not_asked_again_as_meeting_invitee(ser
 
     assert result["type"] == "MEETING_PROPOSAL"
     assert result["proposal"]["invitees"] == ["john@carter.io"]
+
+
+def test_a_customer_missing_from_the_crm_is_reported_once(service):
+    earlier = [
+        {"id": "6b00000000000000000000a1", "senderType": "USER", "content": CLIENT_EXAMPLE, "createdAt": "2026-10-17T06:00:00.000Z"},
+        {"id": "6b00000000000000000000a2", "senderType": "AI", "createdAt": "2026-10-17T06:00:05.000Z",
+         "content": "What time is it due?\n\nI couldn’t find John in your CRM, so this isn't linked to a customer record."},
+    ]
+    service.llm = ScriptedLLM([_proposal_task(customer_mentions=["John"])])
+    body = _with_requester("at 3 pm")
+    body["recentMessages"] = [*earlier, *body["recentMessages"]]
+
+    reply = _ok(service, body)["reply"]["content"]
+
+    assert "John" not in reply  # said once already (even with a typographic apostrophe)
+
+
+def test_a_confirmed_customer_is_written_once_whatever_the_capitalisation():
+    from types import SimpleNamespace
+
+    from src.chat_turn import _attach_customers
+
+    kongkon = SimpleNamespace(email="kongkon@gmail.com", describe=lambda: "kongkon (kongkon@gmail.com)")
+    payload = {"title": "Prepare proposal for Kongkon", "description": "Prepare a proposal.\n\nCustomer: Kongkon (kongkon@gmail.com)"}
+
+    assert _attach_customers("TASK", payload, [kongkon]) == payload
+    fresh = _attach_customers("TASK", {"title": "Prepare proposal"}, [kongkon])
+    assert fresh["description"] == "Customer: kongkon (kongkon@gmail.com)"

@@ -222,6 +222,26 @@ Before this is returned, the AI Backend re-reads from Main Backend:
 The AI Backend never calls HubSpot or Salesforce and never executes the
 update. Main Backend validates, the organizer approves, Main Backend executes.
 
+## 4A. Dates, times and conversation memory
+
+- Relative dates ("next Friday", "in 3 days", "the Saturday after next", "the
+  25th", "tonight at 9") are read from a five-week calendar the model is given,
+  built from `context.currentTime` in `context.effectiveTimezone`; the model
+  never counts days itself. A vague time ("Saturday night", "tomorrow
+  morning") keeps the date and asks for the exact time.
+- A draft stores only a complete `startsAt` / `dueDate`. A date given without
+  a time - or a time without a date - is remembered in the id of the question
+  that asks for the rest, for example `meeting-start-time--on-2026-11-16`,
+  `task-due-date--at-15-00`, `meeting-start-conflict--on-2026-11-16`. Main
+  Backend stores questions unchanged with the draft and sends them back in
+  `pendingDrafts`, so the next turn completes the same date even when the
+  organizer's answer does not repeat it ("at 3 pm"). Question ids stay within
+  Main Backend's 128-character limit.
+- Changing only the date of a complete draft keeps its time ("move it to
+  Friday"), and changing only the time keeps its date.
+- "I couldn't find X in your CRM" is said once per conversation, not on every
+  later turn.
+
 ## 5. Idempotency
 
 Shared by both transports, keyed by `organizationId` + `idempotencyKey`. The

@@ -18,6 +18,13 @@ def _jwt_secret(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _plain_text_replies(monkeypatch):
+    """Behaviour tests compare reply text; the HTML rendering has its own tests
+    (tests/test_reply_format.py)."""
+    monkeypatch.setattr(settings, "chat_reply_format", "text")
+
+
+@pytest.fixture(autouse=True)
 def _agent_catalog_store_path(tmp_path, monkeypatch):
     """Keep every test's AgentCatalogStore off the real repo `data/` directory,
     including the one FastAPI's lifespan builds by default for tests that never

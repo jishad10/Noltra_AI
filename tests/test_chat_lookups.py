@@ -10,6 +10,7 @@ falls back to asking.
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime
 
 import httpx
@@ -18,6 +19,7 @@ import pytest
 from app.deps import get_backend_context_client
 from app.main import app
 from src.backend_context import BackendContextClient, BackendContextError, parse_events, parse_suggestions
+from src.chat_lookups import LookupScope, LookupSession
 from src.config import settings
 from src.llm import LLMTurn
 
@@ -556,3 +558,63 @@ def test_a_confirmed_customer_is_written_once_whatever_the_capitalisation():
     assert _attach_customers("TASK", payload, [kongkon]) == payload
     fresh = _attach_customers("TASK", {"title": "Prepare proposal"}, [kongkon])
     assert fresh["description"] == "Customer: kongkon (kongkon@gmail.com)"
+
+
+# ---------------------------------------------------------------------------
+# Typos, listing customers, and side questions while a draft is pending
+# ---------------------------------------------------------------------------
+
+KONGKON_ROW = {"id": "6af40fef9ff07abe4d79f244", "name": "kongkon", "email": "kongkon@gmail.com"}
+MONIR_ROW = {"id": "6af40b4a9ff07abe4d79ed95", "name": "Monir Hossain", "email": "monir.bdcalling@gmail.com", "company": "Bd Calling It"}
+
+
+@pytest.mark.parametrize(("typed", "expected"), [
+    ("kokon", ["kongkon"]), ("konkon", ["kongkon"]), ("Monir", ["Monir Hossain"]), ("monr", ["Monir Hossain"]),
+    ("Tauhid", []), ("ab", []),
+])
+def test_close_matches_offer_likely_misspellings(typed, expected):
+    from src.backend_context import parse_customers
+    from src.chat_lookups import close_matches
+
+    candidates, _ = parse_customers({"items": [KONGKON_ROW, MONIR_ROW, {"id": "x3", "name": "saurov", "email": "saurov@gmail.com"}]})
+    assert [c.name for c in close_matches(typed, candidates)] == expected
+
+
+def test_a_misspelled_invitee_gets_a_did_you_mean_question(service):
+    service.context.customers = {"": [KONGKON_ROW, MONIR_ROW]}  # the empty search lists customers
+    service.llm = ScriptedLLM([_meeting_turn(platform="ZOOM", start_local_date="2026-10-18", start_local_time="15:00", invitees_without_email=["Kokon"])])
+
+    result = _ok(service, _with_requester("Schedule a Zoom meeting with kokon tomorrow at 3pm"))["result"]
+
+    [question] = result["questions"]
+    assert question["question"] == "I couldn't find Kokon in your CRM. Did you mean kongkon (kongkon@gmail.com)? If not, what email address should be used to invite them?"
+    assert [o["value"] for o in question["options"]] == ["kongkon@gmail.com", "NONE"]
+    assert question["id"] == "invitee-crm-kokon"  # answering "yes" follows the normal CRM confirmation
+
+
+def test_an_empty_customer_search_lists_customers():
+    context = FakeContext(customers={"": [KONGKON_ROW, MONIR_ROW]})
+    session = LookupSession(LookupScope.from_request(_with_requester("show me all my CRM customers"), context))
+
+    result = json.loads(asyncio.run(session.execute("search_customers", {"query": ""})))
+
+    assert [c["name"] for c in result["customers"]] == ["kongkon", "Monir Hossain"]
+    assert context.calls[-1][3] == ""
+
+
+def test_a_side_question_is_answered_not_replaced_by_an_earlier_customer_question(service):
+    service.context.customers = {"monir": [MONIR_ROW]}
+    service.llm = ScriptedLLM([_turn("CHAT", "There are no events on your calendar this week.", customer_mentions=["Monir"])])
+
+    body = _ok(service, _with_requester("can you check all of our schedule??"))
+
+    assert body["reply"]["content"] == "There are no events on your calendar this week."
+
+
+def test_a_customer_named_in_the_message_is_still_confirmed_first(service):
+    service.context.customers = {"monir": [MONIR_ROW]}
+    service.llm = ScriptedLLM([_turn("CHAT", "Monir's deal is in negotiation.", customer_mentions=["Monir"])])
+
+    body = _ok(service, _with_requester("how is the deal with Monir going?"))
+
+    assert body["reply"]["content"].startswith("I found Monir Hossain (Bd Calling It, monir.bdcalling@gmail.com) in your CRM.")

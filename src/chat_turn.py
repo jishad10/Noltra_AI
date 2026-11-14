@@ -48,6 +48,7 @@ from .action_payloads import (
 )
 from .activity import EventSink, activity, ignore_events
 from .attachments import user_content
+from .reply_format import to_text
 from .business_memory import MEMORY_RULES, REMEMBER_FIELD, proposed_memories, recall_for_turn, render_memories
 from .chat_crm import CRM_KIND, assemble_crm_update, object_of, prefetch_crm, provider_of, sanitize_crm_payload
 from .chat_lookups import (
@@ -188,6 +189,11 @@ def _local_rendering(value: Any, timezone_name: str) -> str | None:
     if instant is None or not is_valid_timezone(timezone_name):
         return None
     return instant.astimezone(ZoneInfo(timezone_name)).strftime("%Y-%m-%d %H:%M (%A)")
+
+
+def _as_text(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """AI messages from history as plain text (they are stored as HTML)."""
+    return [{**m, "content": to_text(m["content"])} if m.get("senderType") == "AI" and isinstance(m.get("content"), str) else m for m in messages]
 
 
 def _known_moment(draft: dict[str, Any] | None, field: str, timezone_name: str) -> tuple[str | None, str | None]:
@@ -632,7 +638,7 @@ async def _model_turn(
         calls = turn.tool_calls if turn is not None else []
         history_called = can_load and any(c.name == HISTORY_TOOL for c in calls)
         if history_called:
-            older = await history_loader(request)  # type: ignore[misc]
+            older = _as_text(await history_loader(request))  # type: ignore[misc]
         # At most one history page per turn.
         can_load = False
         lookup_calls = [c for c in calls if c.name in LOOKUP_TOOLS] if lookup_rounds and session is not None else []
@@ -1124,6 +1130,9 @@ def _assemble(
     notes: list[str] = []
     if outcome:
         payload = _attach_customers(kind, payload, outcome.resolved)
+        if outcome.questions:
+            # Confirming the CRM match supplies the address: no separate catch-all email question.
+            questions = [q for q in questions if q["id"] != "invitee-email"]
         questions = [*outcome.questions, *questions]
         if missing := _unreported(outcome.not_found, request, older or []):
             notes.append(_not_found_note(missing, linked=True))
@@ -1235,6 +1244,8 @@ async def run_chat_turn(
     turn is answered from the conversation alone. `attachments` are files uploaded with this message.
     `on_event` receives progress events for a streamed turn; the result is the
     same with or without it."""
+    # Earlier replies come back as the HTML the frontend showed: the model reads text.
+    request = {**request, "recentMessages": _as_text(request.get("recentMessages") or [])}
     progress = _Progress(request, on_event or ignore_events, live=on_event is not None)
     drafts = latest_drafts(request.get("pendingDrafts") or [])
     scope = LookupScope.from_request(request, context_client)

@@ -100,7 +100,7 @@ Headers: `Content-Type: text/event-stream; charset=utf-8`,
 | Event | Data | Meaning |
 |---|---|---|
 | `activity` | `{stage, agent, agent_display_name, message, tool?, success?}` | Progress. `stage`: `planning`, `tool_started`, `tool_finished`, `agent_finished`, `reviewing`. One agent answers each turn, so `delegating` is never sent. Never prompts, arguments or private data. |
-| `text_delta` | `{text}` | The reply **while the model is still writing it**. Temporary: the final `reply.content` is authoritative. |
+| `text_delta` | `{text}` | The reply **while the model is still writing it**, as plain text. Temporary: the final `reply.content` (HTML) replaces it. |
 | `text_reset` | `{}` | Discard the streamed text so far. Sent when the model's draft is not used (it looks something up first) or when the final reply differs from what was streamed. |
 | `: ping` | (comment) | Sent whenever 15 seconds pass without another event. |
 | `result` | the complete `AiChatTurnResponse` | Exactly one, on success. Last event. |
@@ -145,6 +145,24 @@ data: {"schemaVersion":"1.0","turnId":"...","conversationId":"...","inReplyToMes
 A client that disconnects cancels the model and lookup work; nothing partial
 is stored.
 
+### `reply.content` is HTML
+
+`reply.content` is a small HTML fragment so the frontend can show paragraphs,
+lists and bold text. Every other field is unchanged.
+
+- Only these tags are ever produced: `<p>`, `<br>`, `<ul>`, `<ol>`, `<li>`,
+  `<strong>`. There are no attributes, links, styles or scripts.
+- The text inside is always escaped first, so nothing a customer record, a file
+  or the model wrote can turn into markup.
+- Example: `<p>To prepare the meeting proposal, I need a few details:</p><ul><li>What time should it start?</li><li>Zoom or Google Meet?</li></ul>`
+- Render it as HTML (in React, `dangerouslySetInnerHTML` after an allow-list
+  sanitizer such as DOMPurify with the tags above). For one-line previews,
+  strip the tags.
+- Streamed `text_delta` fragments are plain text; when `result` arrives,
+  replace the streamed preview with the HTML `reply.content`.
+- Earlier HTML replies sent back in `recentMessages` are read as plain text.
+- `CHAT_REPLY_FORMAT=text` switches back to plain text.
+
 ### `AiChatTurnResponse`
 
 ```ts
@@ -153,7 +171,7 @@ type AiChatTurnResponse = {
   turnId: string;                 // = request.turnId
   conversationId: string;         // = request.conversation.id
   inReplyToMessageId: string;     // = request.message.id
-  reply: { id: string; content: string; agent: AgentIdentity };  // agent = selectedAgent, exactly
+  reply: { id: string; content: string; agent: AgentIdentity };  // content = HTML fragment (see below); agent = selectedAgent, exactly
   result:
     | { type: "MESSAGE" }
     | { type: "CLARIFICATION"; draft: { id; kind: "TASK" | "MEETING" | "CRM_RECORD_UPDATE"; payload }; questions: ClarificationQuestion[] }
@@ -335,6 +353,7 @@ AI Backend:
 | `REDIS_URL` | — | Shared idempotency store (§5). Required when replicas run on more than one host |
 | `CHAT_REQUIRE_CONTENT_LENGTH` | `true` | `411` for a multipart request without `Content-Length` |
 | `CHAT_MAX_IMAGE_PIXELS` | `50000000` | Largest image decoded before a turn |
+| `CHAT_REPLY_FORMAT` | `html` | `reply.content` as an HTML fragment, or `text` for plain text |
 
 Main Backend:
 

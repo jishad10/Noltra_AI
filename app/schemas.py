@@ -1052,6 +1052,17 @@ ChatTurnResult = Annotated[
 ]
 
 
+class ChatMemoryOut(_ChatOutModel):
+    """A durable fact the organizer stated. Main Backend stores it as
+    PENDING_REVIEW; only owner-approved memories are recalled later."""
+
+    kind: Literal["CUSTOMER", "PREFERENCE", "MEETING", "COMMITMENT", "RESPONSIBILITY", "GOAL", "FINANCIAL_TARGET", "DECISION", "OPEN_ITEM"]
+    content: str = Field(min_length=1, max_length=1_000)
+    # Main Backend customer ids the organizer confirmed - never one the model wrote.
+    contact_ids: list[Annotated[str, Field(pattern=r"^[a-fA-F0-9]{24}$")]] | None = Field(default=None, max_length=10)
+    due_on: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
 class AiChatTurnResponse(_ChatOutModel):
     schema_version: Literal["1.0"]
     turn_id: str
@@ -1059,6 +1070,7 @@ class AiChatTurnResponse(_ChatOutModel):
     in_reply_to_message_id: str
     reply: ChatReplyOut
     result: ChatTurnResult
+    memories: list[ChatMemoryOut] | None = Field(default=None, max_length=5)
 
 
 class ChatErrorOut(BaseModel):

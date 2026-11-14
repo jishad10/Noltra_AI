@@ -242,6 +242,44 @@ update. Main Backend validates, the organizer approves, Main Backend executes.
 - "I couldn't find X in your CRM" is said once per conversation, not on every
   later turn.
 
+## 4B. Long-term business memory
+
+Main Backend stores the memory and the owner reviews it; see Main Backend's
+`docs/BUSINESS_MEMORY.md`. On every turn with `requester.userId` the AI Backend:
+
+1. **Recalls** owner-approved (`ACTIVE`) memories from
+   `GET /api/v1/ai-internal/organizations/{org}/business-memory`, scoped to the
+   customers on the pending drafts and matched against the message, plus the
+   company's goals and targets. They are shown to the model as background data
+   (an activity `tool_started` / `tool_finished` with `tool: "business_memory"`).
+   A failed recall is an empty one, never a failed turn.
+2. Offers the read-only lookup `recall_business_memory(query)` for questions
+   such as "what did I promise Kongkon?".
+3. **Proposes** up to 3 durable facts the organizer stated in this message
+   (customers, preferences, meetings, commitments, responsibilities, goals,
+   financial targets, decisions, open items) as an optional top-level
+   `memories` array:
+
+```json
+"memories": [
+  { "kind": "COMMITMENT", "content": "Send Kongkon the revised pricing by 2026-11-20.",
+    "contactIds": ["6af40fef9ff07abe4d79f244"], "dueOn": "2026-11-20" }
+]
+```
+
+- `contactIds` only ever holds a Main Backend customer id the organizer
+  confirmed (a confirmed CRM match or a pending draft's `customerId`).
+- Facts already in the recalled memory are not proposed again; Main Backend
+  also deduplicates per organization.
+- Greetings, questions, requests to Laura and file contents are not remembered,
+  and a person given a responsibility is treated as a team member, not a
+  customer to search for.
+- Laura never says she has saved or remembered anything: the owner approves
+  each memory before it is used.
+- Memories are part of the stored turn, so a replay returns the same ones.
+- Without Main Backend context (no `requester` scope), nothing is recalled or
+  proposed.
+
 ## 5. Idempotency
 
 Shared by both transports, keyed by `organizationId` + `idempotencyKey`. The

@@ -35,6 +35,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .action_payloads import clean_local_date, find_emails, human_date, human_time
+from .business_memory import RECALL_TOOL, RECALL_TOOL_SPEC, execute_recall
 from .chat_crm import CRM_LOOKUP_TOOLS, CRM_TOOL_SPECS, CrmFacts, execute_crm_lookup
 from .backend_context import (
     BackendContextClient,
@@ -52,7 +53,7 @@ SEARCH_CUSTOMERS = "search_customers"
 GET_CUSTOMER = "get_customer_context"
 GET_AVAILABILITY = "get_calendar_availability"
 LIST_EVENTS = "list_calendar_events"
-LOOKUP_TOOLS = frozenset({SEARCH_CUSTOMERS, GET_CUSTOMER, GET_AVAILABILITY, LIST_EVENTS, *CRM_LOOKUP_TOOLS})
+LOOKUP_TOOLS = frozenset({SEARCH_CUSTOMERS, GET_CUSTOMER, GET_AVAILABILITY, LIST_EVENTS, RECALL_TOOL, *CRM_LOOKUP_TOOLS})
 
 # Plain-language progress labels for a streamed turn. Never tool arguments or results.
 LOOKUP_LABELS = {
@@ -63,6 +64,7 @@ LOOKUP_LABELS = {
     "list_crm_objects": "Checking your connected CRM",
     "get_crm_fields": "Reading the CRM fields",
     "find_crm_records": "Finding the CRM record",
+    RECALL_TOOL: "Checking business memory",
 }
 
 # Ids of questions this module asks. A pending draft carrying one of them is how
@@ -71,7 +73,39 @@ CRM_QUESTION_PREFIX = "invitee-crm-"
 CONFLICT_QUESTION_ID = "meeting-start-conflict"
 NONE_OF_THESE = "NONE"
 
+# A draft stores only a complete `startsAt` / `dueDate`, so a date given without a
+# time (or a time without a date) is remembered in the id of the question that
+# asks for the rest - Main Backend keeps questions unchanged with the draft and
+# sends them back on the next turn: "meeting-start-time--on-2026-11-16".
+_MOMENT_ID_RE = re.compile(r"--on-(\d{4}-\d{2}-\d{2})|--at-(\d{2})-(\d{2})")
+
+
+def moment_id(base: str, local_date: str | None = None, local_time: str | None = None) -> str:
+    parts = [base]
+    if local_date:
+        parts.append(f"on-{local_date}")
+    if local_time:
+        parts.append(f"at-{local_time[:5].replace(':', '-')}")
+    return "--".join(parts)
+
+
+def remembered_moment(draft: dict[str, Any] | None, field_name: str) -> tuple[str | None, str | None]:
+    """The (local date, local time) a draft's open question for `field_name` remembers."""
+    local_date = local_time = None
+    for question in (draft or {}).get("questions") or []:
+        if not isinstance(question, dict) or question.get("field") != field_name:
+            continue
+        for match in _MOMENT_ID_RE.finditer(str(question.get("id") or "")):
+            if match.group(1):
+                local_date = clean_local_date(match.group(1)) or local_date
+            elif 0 <= int(match.group(2)) < 24 and 0 <= int(match.group(3)) < 60:
+                local_time = f"{match.group(2)}:{match.group(3)}"
+    return local_date, local_time
+
 _SEARCH_LIMIT = 10
+# Customers compared for a close spelling when a name finds nothing.
+_SUGGEST_POOL = 100
+_LIST_LIMIT = 25
 _MAX_CHOICES = 6
 _MAX_CALLS_PER_ROUND = 4
 _MAX_RESULT_CHARS = 8_000
@@ -144,7 +178,7 @@ LOOKUP_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": SEARCH_CUSTOMERS,
-            "description": "Search the organizer's CRM for customers by name, company, email, or phone. Read-only.",
+            "description": "Search the organizer's CRM for customers by name, company, email, or phone; an empty query lists the customers. Read-only.",
             "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
         },
     },
@@ -181,6 +215,7 @@ LOOKUP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     *CRM_TOOL_SPECS,
+    RECALL_TOOL_SPEC,
 ]
 
 
@@ -208,6 +243,8 @@ class LookupSession:
         if name in CRM_LOOKUP_TOOLS:
             return await execute_crm_lookup(self.scope, name, args)
         try:
+            if name == RECALL_TOOL:
+                return _dump(await execute_recall(self.scope, args))
             return _dump(await self._execute(name, args))
         except BackendContextError as exc:
             if exc.status == 404 and name == GET_CUSTOMER:
@@ -217,10 +254,9 @@ class LookupSession:
     async def _execute(self, name: str, args: dict[str, Any]) -> Any:
         scope = self.scope
         if name == SEARCH_CUSTOMERS:
-            query = args.get("query")
-            if not isinstance(query, str) or not query.strip():
-                return {"error": "query is required."}
-            body = await scope.client.search_customers(scope.organization_id, scope.requester_user_id, query, limit=_SEARCH_LIMIT)
+            query = args.get("query") if isinstance(args.get("query"), str) else ""
+            # An empty query lists customers ("show me all my CRM customers").
+            body = await scope.client.search_customers(scope.organization_id, scope.requester_user_id, query.strip(), limit=_SEARCH_LIMIT if query.strip() else _LIST_LIMIT)
             candidates, total = parse_customers(body)
             self.customer_ids.update(c.id for c in candidates)
             return {
@@ -285,6 +321,8 @@ class LookupSession:
 class CustomerMatches:
     candidates: list[CustomerCandidate]
     total: int
+    # No exact match: these are close spellings ("Kokon" -> "kongkon") to offer.
+    suggested: bool = False
 
 
 @dataclass(frozen=True)
@@ -312,7 +350,42 @@ async def _search(scope: LookupScope, name: str) -> CustomerMatches | None:
     except BackendContextError:
         return None
     candidates, total = parse_customers(body)
-    return CustomerMatches(candidates, total)
+    if candidates:
+        return CustomerMatches(candidates, total)
+    # Nothing contains the name as written - offer close spellings instead.
+    try:
+        body = await scope.client.search_customers(scope.organization_id, scope.requester_user_id, "", limit=_SUGGEST_POOL)
+    except BackendContextError:
+        return CustomerMatches([], 0)
+    close = close_matches(name, parse_customers(body)[0])
+    return CustomerMatches(close, len(close), suggested=bool(close))
+
+
+def _edit_distance(a: str, b: str) -> int:
+    previous = list(range(len(b) + 1))
+    for i, char_a in enumerate(a, start=1):
+        current = [i]
+        for j, char_b in enumerate(b, start=1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (char_a != char_b)))
+        previous = current
+    return previous[-1]
+
+
+def close_matches(name: str, candidates: list[CustomerCandidate], limit: int = _MAX_CHOICES) -> list[CustomerCandidate]:
+    """Customers whose name (or one word of it) is a likely misspelling of `name`:
+    at most 1 edit for short names, 2 from five letters, 3 from nine."""
+    query = " ".join(name.lower().split())
+    if len(query) < 3:
+        return []
+    allowed = 1 if len(query) < 5 else 2 if len(query) < 9 else 3
+    scored = []
+    for candidate in candidates:
+        full = " ".join(candidate.name.lower().split())
+        distance = min(_edit_distance(query, part) for part in {full, *full.split()})
+        if distance <= allowed:
+            scored.append((distance, candidate))
+    scored.sort(key=lambda pair: pair[0])
+    return [candidate for _, candidate in scored[:limit]]
 
 
 async def _day_slots(scope: LookupScope, local_date: str, timezone: str, duration: int) -> DaySlots | None:
@@ -388,6 +461,14 @@ def customer_question(name: str, slug: str, matches: CustomerMatches) -> dict[st
     """Ask the organizer to confirm a CRM match - also when there is just one."""
     if not matches.candidates:
         return _q(f"invitee-email-{slug}", "invitees", f"I couldn't find {name} in your CRM. What email address should be used to invite them?", "email")
+    if matches.suggested:
+        with_email = [c for c in matches.candidates if c.email]
+        lines = "; ".join(c.describe() for c in with_email)
+        text = (f"I couldn't find {name} in your CRM. Did you mean {lines}? If not, what email address should be used to invite them?"
+                if with_email else f"I couldn't find {name} in your CRM. What email address should be used to invite them?")
+        options = [{"label": f"Yes, invite {c.name}"[:200], "value": c.email} for c in with_email]
+        options.append({"label": "No, someone else", "value": NONE_OF_THESE})
+        return _q(f"{CRM_QUESTION_PREFIX}{slug}", "invitees", text, "choice" if with_email else "email", options if with_email else None)
     if len(matches.candidates) == 1:
         only = matches.candidates[0]
         if not only.email:
@@ -418,11 +499,12 @@ def _slot_options(local_date: str, slots: list[tuple[datetime, datetime | None]]
 
 def slots_question(day: DaySlots, timezone: str, duration: int) -> dict[str, Any]:
     when = human_date(day.local_date)
+    question_id = moment_id("meeting-start-time", day.local_date)
     if not day.slots:
-        return _q("meeting-start-time", "startsAt", f"I couldn't find a free {duration}-minute slot on {when} within your business hours. What time should the meeting start?", "datetime")
+        return _q(question_id, "startsAt", f"I couldn't find a free {duration}-minute slot on {when} within your business hours. What time should the meeting start?", "datetime")
     times = _join([_time_label(s, timezone) for s, _ in day.slots])
     return _q(
-        "meeting-start-time",
+        question_id,
         "startsAt",
         f"On {when} you're free at {times} ({timezone}). Which time should the meeting start?",
         "choice",
@@ -440,7 +522,7 @@ def conflict_question(conflict: BusyEvent, local_date: str, local_time: str, tim
         options = _slot_options(day.local_date, day.slots, timezone)
     text += f' Which time should the meeting start? Or reply "keep {human_time(local_time)}" to keep it anyway.'
     options.append({"label": f"Keep {human_time(local_time)} anyway", "value": f"keep {local_date} {local_time}"})
-    return _q(CONFLICT_QUESTION_ID, "startsAt", text, "choice", options)
+    return _q(moment_id(CONFLICT_QUESTION_ID, local_date), "startsAt", text, "choice", options)
 
 
 _PUBLIC_KEYS = ("id", "field", "question", "inputType", "required", "options")
@@ -472,7 +554,9 @@ def offered_crm_matches(draft: dict[str, Any] | None) -> bool:
 
 
 def warned_of_conflict(draft: dict[str, Any] | None) -> bool:
-    return bool(draft) and any(isinstance(q, dict) and q.get("id") == CONFLICT_QUESTION_ID for q in draft.get("questions") or [])
+    return bool(draft) and any(
+        isinstance(q, dict) and str(q.get("id") or "").split("--", 1)[0] == CONFLICT_QUESTION_ID for q in draft.get("questions") or []
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -501,6 +585,11 @@ def customer_confirm_question(name: str, slug: str, matches: CustomerMatches) ->
     def value(c: CustomerCandidate) -> str:
         return c.email or c.describe()[:200]
 
+    if matches.suggested:
+        lines = " or ".join(c.describe() for c in matches.candidates[:_MAX_CHOICES])
+        options = [{"label": f"Yes, {c.name}"[:200], "value": value(c)} for c in matches.candidates[:_MAX_CHOICES]]
+        options.append({"label": "No, someone else", "value": NONE_OF_THESE})
+        return _q(f"{CUSTOMER_QUESTION_PREFIX}{slug}", "customer", f"I couldn't find {name} in your CRM. Did you mean {lines}?", "choice", options)
     if len(matches.candidates) == 1:
         only = matches.candidates[0]
         return _q(

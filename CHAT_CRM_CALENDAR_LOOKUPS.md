@@ -75,7 +75,7 @@ There are no new keys. The result types are still `MESSAGE`, `CLARIFICATION`,
 | Existing field | New values it can carry |
 |---|---|
 | `result.questions[].field` | `"customer"` (in addition to `title`, `startsAt`, `invitees`, `platform`, `dueDate`) |
-| `result.questions[].id` | `customer-crm-{name}`, `invitee-crm-{name}`, `meeting-start-conflict` |
+| `result.questions[].id` | `customer-crm-{name}`, `invitee-crm-{name}`, `meeting-start-conflict--on-{date}`, `meeting-start-time--on-{date}` |
 | `result.questions[].inputType` | `"choice"` now appears for customer confirmation, free slots and clashes (before: platform only) |
 | `result.questions[].options` | `[{ "label", "value" }]` on every `choice` question |
 | `reply.content` | May end with extra lines (see §4) |
@@ -152,7 +152,7 @@ find John in your CRM. What email address should be used to invite them?"
 
 ```json
 {
-  "id": "meeting-start-time",
+  "id": "meeting-start-time--on-2026-11-14",
   "field": "startsAt",
   "question": "On November 14, 2026 you're free at 10:00 AM and 3:00 PM (Asia/Dhaka). Which time should the meeting start?",
   "inputType": "choice",

@@ -100,7 +100,7 @@ Headers: `Content-Type: text/event-stream; charset=utf-8`,
 | Event | Data | Meaning |
 |---|---|---|
 | `activity` | `{stage, agent, agent_display_name, message, tool?, success?}` | Progress. `stage`: `planning`, `tool_started`, `tool_finished`, `agent_finished`, `reviewing`. One agent answers each turn, so `delegating` is never sent. Never prompts, arguments or private data. |
-| `text_delta` | `{text}` | The reply **while the model is still writing it**. Temporary: the final `reply.content` is authoritative. |
+| `text_delta` | `{text}` | The reply **while the model is still writing it**, as plain text. Temporary: the final `reply.content` (HTML) replaces it. |
 | `text_reset` | `{}` | Discard the streamed text so far. Sent when the model's draft is not used (it looks something up first) or when the final reply differs from what was streamed. |
 | `: ping` | (comment) | Sent whenever 15 seconds pass without another event. |
 | `result` | the complete `AiChatTurnResponse` | Exactly one, on success. Last event. |
@@ -145,6 +145,24 @@ data: {"schemaVersion":"1.0","turnId":"...","conversationId":"...","inReplyToMes
 A client that disconnects cancels the model and lookup work; nothing partial
 is stored.
 
+### `reply.content` is HTML
+
+`reply.content` is a small HTML fragment so the frontend can show paragraphs,
+lists and bold text. Every other field is unchanged.
+
+- Only these tags are ever produced: `<p>`, `<br>`, `<ul>`, `<ol>`, `<li>`,
+  `<strong>`. There are no attributes, links, styles or scripts.
+- The text inside is always escaped first, so nothing a customer record, a file
+  or the model wrote can turn into markup.
+- Example: `<p>To prepare the meeting proposal, I need a few details:</p><ul><li>What time should it start?</li><li>Zoom or Google Meet?</li></ul>`
+- Render it as HTML (in React, `dangerouslySetInnerHTML` after an allow-list
+  sanitizer such as DOMPurify with the tags above). For one-line previews,
+  strip the tags.
+- Streamed `text_delta` fragments are plain text; when `result` arrives,
+  replace the streamed preview with the HTML `reply.content`.
+- Earlier HTML replies sent back in `recentMessages` are read as plain text.
+- `CHAT_REPLY_FORMAT=text` switches back to plain text.
+
 ### `AiChatTurnResponse`
 
 ```ts
@@ -153,7 +171,7 @@ type AiChatTurnResponse = {
   turnId: string;                 // = request.turnId
   conversationId: string;         // = request.conversation.id
   inReplyToMessageId: string;     // = request.message.id
-  reply: { id: string; content: string; agent: AgentIdentity };  // agent = selectedAgent, exactly
+  reply: { id: string; content: string; agent: AgentIdentity };  // content = HTML fragment (see below); agent = selectedAgent, exactly
   result:
     | { type: "MESSAGE" }
     | { type: "CLARIFICATION"; draft: { id; kind: "TASK" | "MEETING" | "CRM_RECORD_UPDATE"; payload }; questions: ClarificationQuestion[] }
@@ -222,6 +240,64 @@ Before this is returned, the AI Backend re-reads from Main Backend:
 The AI Backend never calls HubSpot or Salesforce and never executes the
 update. Main Backend validates, the organizer approves, Main Backend executes.
 
+## 4A. Dates, times and conversation memory
+
+- Relative dates ("next Friday", "in 3 days", "the Saturday after next", "the
+  25th", "tonight at 9") are read from a five-week calendar the model is given,
+  built from `context.currentTime` in `context.effectiveTimezone`; the model
+  never counts days itself. A vague time ("Saturday night", "tomorrow
+  morning") keeps the date and asks for the exact time.
+- A draft stores only a complete `startsAt` / `dueDate`. A date given without
+  a time - or a time without a date - is remembered in the id of the question
+  that asks for the rest, for example `meeting-start-time--on-2026-11-16`,
+  `task-due-date--at-15-00`, `meeting-start-conflict--on-2026-11-16`. Main
+  Backend stores questions unchanged with the draft and sends them back in
+  `pendingDrafts`, so the next turn completes the same date even when the
+  organizer's answer does not repeat it ("at 3 pm"). Question ids stay within
+  Main Backend's 128-character limit.
+- Changing only the date of a complete draft keeps its time ("move it to
+  Friday"), and changing only the time keeps its date.
+- "I couldn't find X in your CRM" is said once per conversation, not on every
+  later turn.
+
+## 4B. Long-term business memory
+
+Main Backend stores the memory and the owner reviews it; see Main Backend's
+`docs/BUSINESS_MEMORY.md`. On every turn with `requester.userId` the AI Backend:
+
+1. **Recalls** owner-approved (`ACTIVE`) memories from
+   `GET /api/v1/ai-internal/organizations/{org}/business-memory`, scoped to the
+   customers on the pending drafts and matched against the message, plus the
+   company's goals and targets. They are shown to the model as background data
+   (an activity `tool_started` / `tool_finished` with `tool: "business_memory"`).
+   A failed recall is an empty one, never a failed turn.
+2. Offers the read-only lookup `recall_business_memory(query)` for questions
+   such as "what did I promise Kongkon?".
+3. **Proposes** up to 3 durable facts the organizer stated in this message
+   (customers, preferences, meetings, commitments, responsibilities, goals,
+   financial targets, decisions, open items) as an optional top-level
+   `memories` array:
+
+```json
+"memories": [
+  { "kind": "COMMITMENT", "content": "Send Kongkon the revised pricing by 2026-11-20.",
+    "contactIds": ["6af40fef9ff07abe4d79f244"], "dueOn": "2026-11-20" }
+]
+```
+
+- `contactIds` only ever holds a Main Backend customer id the organizer
+  confirmed (a confirmed CRM match or a pending draft's `customerId`).
+- Facts already in the recalled memory are not proposed again; Main Backend
+  also deduplicates per organization.
+- Greetings, questions, requests to Laura and file contents are not remembered,
+  and a person given a responsibility is treated as a team member, not a
+  customer to search for.
+- Laura never says she has saved or remembered anything: the owner approves
+  each memory before it is used.
+- Memories are part of the stored turn, so a replay returns the same ones.
+- Without Main Backend context (no `requester` scope), nothing is recalled or
+  proposed.
+
 ## 5. Idempotency
 
 Shared by both transports, keyed by `organizationId` + `idempotencyKey`. The
@@ -277,6 +353,7 @@ AI Backend:
 | `REDIS_URL` | — | Shared idempotency store (§5). Required when replicas run on more than one host |
 | `CHAT_REQUIRE_CONTENT_LENGTH` | `true` | `411` for a multipart request without `Content-Length` |
 | `CHAT_MAX_IMAGE_PIXELS` | `50000000` | Largest image decoded before a turn |
+| `CHAT_REPLY_FORMAT` | `html` | `reply.content` as an HTML fragment, or `text` for plain text |
 
 Main Backend:
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from typing import Literal
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -86,6 +87,9 @@ class Settings(BaseSettings):
     # CHAT_EMIT_CUSTOMER_ID=false only against an older Main Backend that rejects
     # unknown payload fields.
     chat_emit_customer_id: bool = True
+    # `reply.content` format sent to Main Backend: "html" (a safe fragment using only
+    # p, br, ul, ol, li, strong) or "text". The engine always works in plain text.
+    chat_reply_format: Literal["html", "text"] = "html"
 
     # Files uploaded to POST /api/v1/ai/chat: the combined size of the files, matching
     # Main Backend's limit and client_max_body_size in NGINX_SETUP.md - raise them together.

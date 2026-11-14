@@ -25,6 +25,7 @@ open, and drop anything they cannot parse rather than guess.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -38,6 +39,7 @@ from .config import settings
 logger = logging.getLogger(__name__)
 
 _PREFIX = "/api/v1/ai-internal/organizations"
+_MONGO_ID = re.compile(r"[a-fA-F0-9]{24}")
 
 
 class BackendContextError(Exception):
@@ -118,6 +120,23 @@ class BackendContextClient:
             "leadStatus": lead_status,
             "page": max(1, int(page)),
             "limit": _clamp(limit, 1, 100),
+        })
+
+    async def recall_business_memory(
+        self,
+        organization_id: str,
+        requester_user_id: str,
+        *,
+        contact_ids: list[str] | None = None,
+        search: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Owner-approved (ACTIVE) business memories relevant to one turn."""
+        ids = [i for i in dict.fromkeys(contact_ids or []) if _MONGO_ID.fullmatch(i)][:10]
+        return await self._get(organization_id, "/business-memory", requester_user_id, {
+            "contactIds": ",".join(ids) or None,
+            "search": (search or "").strip()[:300] or None,
+            "limit": _clamp(limit, 1, 50),
         })
 
     async def get_customer(

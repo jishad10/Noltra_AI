@@ -44,6 +44,7 @@ from src.attachments import SUPPORTED_FILES, AttachmentError, read_attachment
 from src.briefing_idempotency import IdempotencyStoreUnavailable
 from src.chat_turn import ChatTurnError, chat_fingerprint, run_chat_turn
 from src.config import settings
+from src.reply_format import to_html
 from src.types import Attachment
 
 from ..auth import ai_service_secret_scheme
@@ -253,6 +254,15 @@ class _Turn:
 # ---------------------------------------------------------------------------
 
 
+def _present(response: dict[str, Any]) -> dict[str, Any]:
+    """The response as sent: `reply.content` as a safe HTML fragment (or text,
+    per CHAT_REPLY_FORMAT). Everything else is unchanged. The stored response
+    stays plain text, so a replay is rendered the same way."""
+    if settings.chat_reply_format != "html":
+        return response
+    return {**response, "reply": {**response["reply"], "content": to_html(response["reply"]["content"])}}
+
+
 def _sse(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n"
 
@@ -287,7 +297,7 @@ def _stream(turn: _Turn, first_claim: Any, llm_client: Any, history_loader: Any,
                 if rest := final[len(current):]:
                     for chunk in _text_chunks(rest):
                         await on_event("text_delta", {"text": chunk})
-                await queue.put(_sse("result", stored))
+                await queue.put(_sse("result", _present(stored)))
             except ChatTurnError as exc:
                 await queue.put(_sse("error", {**exc.body(), "detail": exc.message}))
             except asyncio.CancelledError:
@@ -399,7 +409,7 @@ async def chat_turn(
             media_type="text/event-stream; charset=utf-8",
             headers=_SSE_HEADERS,
         )
-    return JSONResponse(await turn.result(first_claim, llm_client, history_loader, context_client))
+    return JSONResponse(_present(await turn.result(first_claim, llm_client, history_loader, context_client)))
 
 
 def publish_request_schema(app: Any) -> None:

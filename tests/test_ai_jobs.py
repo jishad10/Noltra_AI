@@ -548,3 +548,43 @@ def test_event_status_is_derived_from_event_type_and_chief_of_staff_is_allowed(s
     agent = service.catalog.get_active_agent(None, "CHIEF_OF_STAFF")
     assert agent is not None and agent.version == 5
     assert service.event(_event("AGENT_UPSERTED", 6, None)).status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Summary as bullet points
+# ---------------------------------------------------------------------------
+
+
+def test_the_summary_is_bullet_points_one_per_line(service):
+    points = [
+        "Hassan asked for the project quotation first.",
+        "- A follow-up meeting is planned for September 16.",  # a stray dash is not doubled
+        "Pricing and scope are still open.",
+        "Pricing and scope are still open.",  # duplicate dropped
+    ]
+    service.script(_analysis([], summary=None, summary_points=points))
+
+    response = service.analyze(_meet_job())
+
+    assert response.status_code == 200, response.text
+    assert response.json()["analysis"]["summary"] == (
+        "- Hassan asked for the project quotation first.\n"
+        "- A follow-up meeting is planned for September 16.\n"
+        "- Pricing and scope are still open."
+    )
+    tool = service.llm.calls[0]["tools"][0]["function"]["parameters"]
+    assert "summary_points" in tool["required"] and "summary" not in tool["properties"]
+
+
+def test_a_paragraph_summary_is_split_into_bullets(service):
+    service.script(_analysis([], summary="Hassan wants the quotation. The meeting is on Sept. 16 at 3 p.m. Budget is approved!"))
+
+    summary = service.analyze(_meet_job()).json()["analysis"]["summary"]
+
+    assert summary == "- Hassan wants the quotation.\n- The meeting is on Sept. 16 at 3 p.m.\n- Budget is approved!"
+
+
+def test_an_empty_source_summary_is_a_bullet_too(service):
+    body = service.analyze(_meet_job(transcript="")).json()
+
+    assert body["analysis"]["summary"] == "- The source contained no analyzable content."

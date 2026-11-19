@@ -81,3 +81,17 @@ def test_earlier_html_replies_reach_the_model_as_text(service):  # noqa: F811
     assistant = [m["content"] for m in service.llm.calls[0]["messages"] if m["role"] == "assistant"]
     assert "To prepare the meeting proposal, I need a few details:\n\n- What time should it start?\n- Zoom or Google Meet?" in assistant
     assert not any("<li>" in text for text in assistant)
+
+
+def test_bullet_summary_never_returns_a_paragraph():
+    from src.reply_format import bullet_summary
+
+    assert bullet_summary(["  Pricing agreed  ", "1) Next call Friday", "• Send the deck", "", 5]) == (
+        "- Pricing agreed\n- Next call Friday\n- Send the deck"
+    )
+    assert bullet_summary("Mr. Rahman joined. Dr. Sen asked about e.g. pricing. Deal size is 40k.") == (
+        "- Mr. Rahman joined.\n- Dr. Sen asked about e.g. pricing.\n- Deal size is 40k."
+    )
+    assert bullet_summary("- already\n- bulleted") == "- already\n- bulleted"
+    assert bullet_summary(None) == "" and bullet_summary([]) == ""
+    assert bullet_summary([f"Point {i}." for i in range(30)]).count("\n") == 14  # at most 15 points

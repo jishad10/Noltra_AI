@@ -169,7 +169,7 @@ meeting that still needs a time and Hassan's email.
     }
   ],
   "analysis": {
-    "summary": "The speaker requested a quotation and a follow-up project meeting with Hassan.",
+    "summary": "- The speaker asked for the project quotation to be sent first.\n- A follow-up project meeting with Hassan is planned for September 16.",
     "overallConfidence": 0.89,
     "sentimentAnalysis": { "score": { "positive": 35.0, "neutral": 60.0, "negative": 5.0 } },
     "customerIntelligence": { "healthScore": 78.0, "riskLevel": "LOW" },
@@ -247,7 +247,12 @@ Question text includes the known date, so the answer can be a time alone ("3 PM"
 - **Empty source.** A meeting or call with empty transcript text, or a message
   with no text and no attachment text, returns `actions: []` without calling the
   LLM. `analysis` is then
-  `{ summary: "The source contained no analyzable content.", sentiment 0/100/0, healthScore 50, riskLevel "LOW", patternDetection {}, classifiedSegments [] }`.
+  `{ summary: "- The source contained no analyzable content.", sentiment 0/100/0, healthScore 50, riskLevel "LOW", patternDetection {}, classifiedSegments [] }`.
+- **Summary format.** `analysis.summary` is always bullet points, never a
+  paragraph: one point per line, each line starting with `- `, as many points
+  as the source needs (usually 3 to 7, up to 15). It is still a plain string,
+  so Main Backend stores it unchanged. To display it, split on newlines and
+  drop the leading `- `, or render it with `white-space: pre-line`.
 - **User messages.** Only requests in the latest message are proposed, plus any
   earlier user messages that `processingStatus` shows were not processed. Nothing
   already in `pendingProposals` is proposed again. A message that only answers an

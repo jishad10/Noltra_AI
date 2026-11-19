@@ -103,3 +103,48 @@ def to_text(fragment: str) -> str:
     parser.feed(fragment)
     parser.close()
     return re.sub(r"\n{3,}", "\n\n", "".join(parser.parts)).strip()
+
+
+# ---------------------------------------------------------------------------
+# Meeting / call summaries as bullet points
+# ---------------------------------------------------------------------------
+
+_MAX_SUMMARY_POINTS = 15
+_MAX_POINT_CHARS = 500
+_LEADING_MARK = re.compile(r"^\s*(?:[-•*·▪●]+|\d{1,3}[.)])\s*")
+# A sentence ends at . ! or ? followed by space and a capital letter or quote - not
+# before a digit ("Sept. 16") and not after a title or common abbreviation ("Mr. Rahman").
+_SENTENCE_END = re.compile(
+    r"(?<!\bMr\.)(?<!\bMrs\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bSt\.)(?<!\bvs\.)(?<!\bNo\.)(?<!\be\.g\.)(?<!\bi\.e\.)"
+    r"(?<=[.!?])\s+(?=[A-Z\"'“(])"
+)
+
+
+def _point(text: str) -> str:
+    text = " ".join(_LEADING_MARK.sub("", text).split())
+    return text if len(text) <= _MAX_POINT_CHARS else text[: _MAX_POINT_CHARS - 1].rstrip() + "…"
+
+
+def bullet_summary(value: object) -> str:
+    """A meeting or call summary as bullet points only, one `- ` line per point.
+
+    `value` is the model's list of points; a plain string (an older-style
+    paragraph) is split into one point per line, or per sentence. Empty and
+    duplicate points are dropped. Returns "" when there is nothing to say."""
+    if isinstance(value, str):
+        lines = [line for line in value.splitlines() if line.strip()]
+        if len(lines) == 1:
+            lines = _SENTENCE_END.split(lines[0])
+        raw = lines
+    elif isinstance(value, (list, tuple)):
+        raw = [item for item in value if isinstance(item, str)]
+    else:
+        raw = []
+    points: list[str] = []
+    for item in raw:
+        point = _point(item)
+        if point and point.lower() not in (p.lower() for p in points):
+            points.append(point)
+        if len(points) == _MAX_SUMMARY_POINTS:
+            break
+    return "\n".join(f"- {point}" for point in points)

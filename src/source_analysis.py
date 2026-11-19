@@ -41,6 +41,7 @@ from .action_payloads import (
 )
 from .agent_catalog import AGENT_TYPES, AgentCatalogStore
 from .llm import LLMClient
+from .reply_format import bullet_summary
 from .timeutils import resolve_to_utc_iso8601
 
 ANALYSIS_TOOL_NAME = "submit_source_analysis"
@@ -239,7 +240,12 @@ def build_analysis_tool_spec() -> dict[str, Any]:
                             "additionalProperties": False,
                         },
                     },
-                    "summary": {"type": "string"},
+                    "summary_points": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "description": "The summary as bullet points: one short, self-contained point each, as many as the source needs.",
+                    },
                     "overall_confidence": {"type": "number", "minimum": 0, "maximum": 1},
                     "sentiment": {
                         "type": "object",
@@ -272,7 +278,7 @@ def build_analysis_tool_spec() -> dict[str, Any]:
                         },
                     },
                 },
-                "required": ["actions", "summary", "sentiment", "customer_health_score", "customer_risk_level", "pattern_detection"],
+                "required": ["actions", "summary_points", "sentiment", "customer_health_score", "customer_risk_level", "pattern_detection"],
                 "additionalProperties": False,
             },
         },
@@ -318,7 +324,7 @@ ANALYSIS
 - customer_health_score 0-100 (higher is healthier) and customer_risk_level.
 - pattern_detection: 0-100 per signal; omit a signal you cannot judge.
 - classified_segments: verbatim excerpts tagged OBJECTION, COMMITMENT, or ACTION_ITEM.
-- summary: a few plain sentences, including any narrative-only follow-ups.
+- summary_points: the summary as bullet points, never a paragraph. One short, self-contained point per key topic, decision, figure, concern, commitment or next step, in the order discussed, including any narrative-only follow-ups. Use as many points as the source needs - usually 3 to 7, fewer for a short call, more for a long meeting. Each point is one sentence with names and specifics, no leading dash or number.
 - Base everything strictly on the source.
 
 Call `{ANALYSIS_TOOL_NAME}` exactly once."""
@@ -637,7 +643,8 @@ def build_analysis(args: dict[str, Any], actions: list[dict[str, Any]]) -> dict[
     overall = _score(args.get("overall_confidence"), 1.0)
     if overall is None and actions:
         overall = round(sum(a["confidence"] for a in actions) / len(actions), 4)
-    summary = args.get("summary").strip()[:10_000] if isinstance(args.get("summary"), str) else ""
+    # Bullet points only; an older-style `summary` paragraph is split into points too.
+    summary = bullet_summary(args.get("summary_points") or args.get("summary"))[:10_000]
     health = _score(args.get("customer_health_score"))
     return {
         "summary": summary or None,
@@ -655,7 +662,7 @@ def build_analysis(args: dict[str, Any], actions: list[dict[str, Any]]) -> dict[
 def empty_analysis() -> dict[str, Any]:
     """A source with no analyzable content is a genuine no-action result."""
     return {
-        "summary": "The source contained no analyzable content.",
+        "summary": "- The source contained no analyzable content.",
         "sentimentAnalysis": {"score": {"positive": 0.0, "neutral": 100.0, "negative": 0.0}},
         "customerIntelligence": {"healthScore": 50.0, "riskLevel": "LOW"},
         "patternDetection": {},

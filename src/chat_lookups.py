@@ -36,6 +36,7 @@ from zoneinfo import ZoneInfo
 
 from .action_payloads import clean_local_date, find_emails, human_date, human_time
 from .business_memory import RECALL_TOOL, RECALL_TOOL_SPEC, execute_recall
+from .chat_business import BUSINESS_LABELS, BUSINESS_LOOKUP_TOOLS, BUSINESS_TOOL_SPECS, execute_business_lookup
 from .chat_crm import CRM_LOOKUP_TOOLS, CRM_TOOL_SPECS, CrmFacts, execute_crm_lookup
 from .backend_context import (
     BackendContextClient,
@@ -53,10 +54,11 @@ SEARCH_CUSTOMERS = "search_customers"
 GET_CUSTOMER = "get_customer_context"
 GET_AVAILABILITY = "get_calendar_availability"
 LIST_EVENTS = "list_calendar_events"
-LOOKUP_TOOLS = frozenset({SEARCH_CUSTOMERS, GET_CUSTOMER, GET_AVAILABILITY, LIST_EVENTS, RECALL_TOOL, *CRM_LOOKUP_TOOLS})
+LOOKUP_TOOLS = frozenset({SEARCH_CUSTOMERS, GET_CUSTOMER, GET_AVAILABILITY, LIST_EVENTS, RECALL_TOOL, *CRM_LOOKUP_TOOLS, *BUSINESS_LOOKUP_TOOLS})
 
 # Plain-language progress labels for a streamed turn. Never tool arguments or results.
 LOOKUP_LABELS = {
+    **BUSINESS_LABELS,
     SEARCH_CUSTOMERS: "Searching your customers",
     GET_CUSTOMER: "Opening the customer's record",
     GET_AVAILABILITY: "Checking your free time",
@@ -125,9 +127,12 @@ class LookupScope:
     requester_user_id: str
     timezone: str
     now: datetime
+    # The organizer's own access token, verified to be theirs (chat_business.requester_token).
+    # Only the business-data lookups use it; it is kept out of repr() and logs.
+    access_token: str | None = field(default=None, repr=False)
 
     @classmethod
-    def from_request(cls, request: dict[str, Any], client: Any) -> "LookupScope | None":
+    def from_request(cls, request: dict[str, Any], client: Any, access_token: str | None = None) -> "LookupScope | None":
         requester = request.get("requester") if isinstance(request.get("requester"), dict) else {}
         user_id = requester.get("userId")
         if client is None or not getattr(client, "configured", True) or not isinstance(user_id, str) or not user_id:
@@ -138,7 +143,13 @@ class LookupScope:
             requester_user_id=user_id,
             timezone=request["context"]["effectiveTimezone"],
             now=datetime.fromisoformat(request["context"]["currentTime"]),
+            access_token=access_token or None,
         )
+
+    @property
+    def business_data(self) -> bool:
+        """Whether the organizer's dashboards can be read this turn."""
+        return bool(self.access_token)
 
 
 def _local(instant: datetime, timezone: str) -> datetime:
@@ -219,6 +230,12 @@ LOOKUP_TOOL_SPECS: list[dict[str, Any]] = [
 ]
 
 
+def lookup_tool_specs(scope: LookupScope) -> list[dict[str, Any]]:
+    """The lookups offered to the model this turn: CRM, calendar and memory always;
+    the organizer's dashboards only when their verified token came with the turn."""
+    return [*LOOKUP_TOOL_SPECS, *(BUSINESS_TOOL_SPECS if scope.business_data else [])]
+
+
 class LookupSession:
     """Executes the model's lookup calls for one turn and remembers which customer
     ids a search actually returned."""
@@ -242,6 +259,8 @@ class LookupSession:
         args = args if isinstance(args, dict) else {}
         if name in CRM_LOOKUP_TOOLS:
             return await execute_crm_lookup(self.scope, name, args)
+        if name in BUSINESS_LOOKUP_TOOLS:
+            return await execute_business_lookup(self.scope, name, args)
         try:
             if name == RECALL_TOOL:
                 return _dump(await execute_recall(self.scope, args))

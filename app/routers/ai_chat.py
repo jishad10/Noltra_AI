@@ -42,6 +42,7 @@ from starlette.datastructures import UploadFile
 
 from src.attachments import SUPPORTED_FILES, AttachmentError, read_attachment
 from src.briefing_idempotency import IdempotencyStoreUnavailable
+from src.chat_business import requester_token
 from src.chat_turn import ChatTurnError, chat_fingerprint, run_chat_turn
 from src.config import settings
 from src.reply_format import to_html
@@ -177,8 +178,18 @@ async def _read_turn(request: Request) -> tuple[AiChatTurnRequest, tuple[Attachm
 
 
 class _Turn:
-    def __init__(self, payload: AiChatTurnRequest, attachments: tuple[Attachment, ...], fingerprints: list[dict[str, Any]], store: Any) -> None:
+    def __init__(
+        self,
+        payload: AiChatTurnRequest,
+        attachments: tuple[Attachment, ...],
+        fingerprints: list[dict[str, Any]],
+        store: Any,
+        access_token: str | None = None,
+    ) -> None:
         self.request = payload.model_dump(by_alias=True, mode="json", exclude_unset=True)
+        # The organizer's verified token (if Main Backend forwarded one): only the
+        # business-data lookups use it. Not stored, not logged, not fingerprinted.
+        self.access_token = access_token
         self.attachments = attachments
         self.key = f"{payload.organization_id}:{payload.idempotency_key}"
         self.fingerprint = chat_fingerprint(self.request, fingerprints)
@@ -224,6 +235,7 @@ class _Turn:
                     context_client=context_client,
                     attachments=self.attachments,
                     on_event=on_event,
+                    access_token=self.access_token,
                 )
                 AiChatTurnResponse.model_validate(response)
             except ChatTurnError:
@@ -398,9 +410,14 @@ async def chat_turn(
     `MEETING_PROPOSAL`, or `CRM_RECORD_UPDATE_PROPOSAL`. Never creates a task or
     meeting, never changes a CRM record, and never writes to Main Backend. With
     `requester.userId` it reads the organization's customers, calendar and
-    connected CRM through Main Backend's internal routes to ground the answer."""
+    connected CRM through Main Backend's internal routes to ground the answer.
+    With the organizer's own `Authorization: Bearer` token (forwarded by Main
+    Backend on the streamed transport, and verified to belong to `requester`) it
+    also reads their dashboards - ROI, tasks, AI workforce, CRM revenue - through
+    Main Backend's existing organizer routes, read-only, for that turn."""
     payload, attachments, fingerprints = await _read_turn(request)
     turn = _Turn(payload, attachments, fingerprints, store)
+    turn.access_token = requester_token(turn.request, request.headers.get("authorization"))
     first_claim = await turn.claim()  # a 409 is a JSON error, before any stream starts
 
     if "text/event-stream" in request.headers.get("accept", "").lower():

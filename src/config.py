@@ -20,8 +20,12 @@ class Settings(BaseSettings):
     jwt_access_expires_in: str = "1d"
 
     # Service-to-service credential used exclusively for the backend's internal
-    # AI gateway.  It is deliberately separate from user JWTs: an AI worker
-    # must never receive an end-user access token or provider credentials.
+    # AI gateway.  It is deliberately separate from user JWTs. The one place a
+    # chat turn uses an end-user access token is the organizer's own dashboards
+    # (chat_business.py): Main Backend forwards the organizer's token with a
+    # streamed turn, it is verified against the turn's requester with
+    # `jwt_access_secret`, used for read-only GETs during that turn only, and
+    # never stored or logged. Provider credentials never reach this service.
     ai_actions_shared_secret: str | None = None
     ai_service_timeout_seconds: float = 30.0
 
@@ -77,6 +81,9 @@ class Settings(BaseSettings):
     # Context API). Only used when Main Backend sends `requester.userId`. Each
     # lookup has its own HTTP timeout; a failed lookup falls back to asking.
     chat_context_timeout_seconds: float = 5.0
+    # The organizer's dashboards (ROI, tasks, workforce, CRM revenue) are
+    # aggregations over the organization's data, so they get a longer timeout.
+    chat_business_timeout_seconds: float = 8.0
     # A CRM edit needs objects, fields and the record before it can be submitted.
     chat_max_lookup_rounds: int = 4
     chat_availability_buffer_minutes: int = 15

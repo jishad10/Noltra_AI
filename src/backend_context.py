@@ -103,6 +103,35 @@ class BackendContextClient:
             raise BackendContextError(response.status_code, "Main Backend returned an unexpected body.")
         return body
 
+    async def user_get(self, path: str, access_token: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """One of Main Backend's organizer-facing routes (`path` starts with
+        `/api/v1/`), read as the organizer: Main Backend checks their access token,
+        organization and role exactly as it does for the app. Used only for the
+        read-only business-data lookups (chat_business.py). The token is never
+        logged; the public `{success, data}` envelope is unwrapped."""
+        url = f"{self._base_url}{path}"
+        query = {key: value for key, value in (params or {}).items() if value is not None}
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {access_token}"}
+        label = path.split("/")[3] if path.count("/") > 2 else path
+        try:
+            async with httpx.AsyncClient(timeout=settings.chat_business_timeout_seconds, transport=self._transport) as client:
+                response = await client.get(url, params=query, headers=headers)
+        except httpx.HTTPError as exc:
+            logger.warning("Main Backend business lookup unreachable: path=%s error=%s", label, type(exc).__name__)
+            raise BackendContextError(None, "Main Backend could not be reached.") from exc
+        if response.status_code >= 400:
+            logger.warning("Main Backend business lookup failed: path=%s status=%s", label, response.status_code)
+            raise BackendContextError(response.status_code, f"Main Backend lookup failed ({response.status_code}).")
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise BackendContextError(response.status_code, "Main Backend returned a non-JSON body.") from exc
+        if isinstance(body, dict) and "success" in body and "data" in body:
+            body = body["data"]
+        if not isinstance(body, dict):
+            raise BackendContextError(response.status_code, "Main Backend returned an unexpected body.")
+        return body
+
     async def search_customers(
         self,
         organization_id: str,

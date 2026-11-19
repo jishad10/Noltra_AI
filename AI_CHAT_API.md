@@ -23,9 +23,25 @@ clashes) is detailed in [CHAT_CRM_CALENDAR_LOOKUPS.md](CHAT_CRM_CALENDAR_LOOKUPS
 x-ai-actions-secret: <shared-service-secret>
 ```
 
-Compared in constant time. A forwarded `Authorization` header is ignored.
-Customer, calendar and CRM reads always use the service secret and the
-request's `requester.userId` — never an id from model output.
+Compared in constant time. Customer, calendar and CRM reads always use the
+service secret and the request's `requester.userId` — never an id from model
+output.
+
+Main Backend's streaming client also forwards the organizer's own token:
+
+```http
+Authorization: Bearer <organizer access token>
+```
+
+It is optional and is used for one thing only: reading the organizer's
+dashboards (ROI, tasks, AI workforce, CRM revenue — §4C) through Main Backend's
+existing organizer routes, as that organizer, during that turn. Before it is
+used it is verified with `JWT_ACCESS_SECRET` (Main Backend's signing secret) to
+be an unexpired `access` token issued to this turn's `requester.userId` in this
+`organizationId`; any other token is ignored. It is never stored, never logged,
+never sent to the model, and not part of the idempotency fingerprint (§5).
+Without it the dashboard lookups are simply off, and Laura says those numbers
+are in the Noltra dashboards instead of guessing.
 
 ## 2. Request
 
@@ -298,6 +314,47 @@ Main Backend stores the memory and the owner reviews it; see Main Backend's
 - Without Main Backend context (no `requester` scope), nothing is recalled or
   proposed.
 
+## 4C. General conversation and business data
+
+Not every message is a task. Laura is prompted as a business partner first:
+greetings, questions about the business, advice, suggestions, brainstorming,
+explanations and summaries are answered as a plain `MESSAGE`, and "sales are
+slow" is a conversation to have, not a task to prepare. A task, meeting or CRM
+update is only prepared when the organizer asks for one (or answers a pending
+draft). A reply that reports what the organization or its agents did ("this
+month we've automated 12 tasks") is kept; only Laura's own claim to have
+created, scheduled or sent something is still withdrawn.
+
+When the organizer's token is forwarded (§1), the model also has read-only
+lookups over the organizer's own dashboards. Nothing new was added to Main
+Backend: these are its existing organizer routes, called as the organizer, so
+Main Backend applies the organizer's role exactly as it does for the app (the
+ROI dashboard, for example, is for owners and admins).
+
+| Lookup | Main Backend route | Answers |
+|---|---|---|
+| `get_roi_dashboard(range)` | `GET /api/v1/roi-dashboard?range=7_DAYS\|30_DAYS\|90_DAYS` | ROI report: measured automation vs the previous period, estimated hours and money saved, 30-day projection, savings by category, tasks by agent, weekly trend, CRM pipeline |
+| `get_business_overview(days)` | `GET /api/v1/organizer-dashboard/summary?days=2..30` | Today's tasks and overdue count, meetings scheduled, hours and money saved, with comparisons |
+| `get_task_overview()` | `GET /api/v1/organizer-dashboard/task-overview` | This week's tasks (total, completed, in progress, pending, overdue) vs last week, by department |
+| `get_top_priorities(limit)` | `GET /api/v1/organizer-dashboard/top-priorities?limit=1..20` | Highest-priority open tasks |
+| `get_ai_workforce(days)` | `GET /api/v1/agent-workforce/dashboard?from&to` | Each agent's runs, success rate, proposals and tasks |
+| `get_crm_revenue(group_by)` | `GET /api/v1/crm/analytics/revenue?groupBy=stage\|month` | Pipeline value and deal counts per currency |
+
+- Each call is a `tool_started` / `tool_finished` activity with the lookup's
+  name as `tool` (for example "Pulling your ROI dashboard").
+- Responses are compacted for the model: daily series become weekly totals,
+  ids and chart-only fields are dropped. Every `UNAVAILABLE` value stays
+  `UNAVAILABLE` and the model is told never to report it as zero, to call
+  estimates estimates, and never to add CRM revenue to money saved.
+- "Give me an ROI report" produces a structured answer from the live data:
+  a headline, the key numbers against the previous period, what drove them,
+  the projection, and concrete recommendations — as the same HTML `reply.content`.
+- A `403` (the organizer's role may not see that dashboard), a `401` (expired
+  session) or an outage is explained to the organizer; no number is ever
+  guessed. Each call has its own timeout (`CHAT_BUSINESS_TIMEOUT_SECONDS`).
+- The queued JSON transport (`AI_CHAT_TURN_JOB`) sends no token, so there the
+  dashboards are off and the rest of the turn is unchanged.
+
 ## 5. Idempotency
 
 Shared by both transports, keyed by `organizationId` + `idempotencyKey`. The
@@ -348,6 +405,8 @@ AI Backend:
 |---|---|---|
 | `BACKEND_API_URL` | — | Main Backend **host only**, e.g. `https://api.noltra.ai` (no `/api`) |
 | `AI_ACTIONS_SHARED_SECRET` | — | Shared with Main Backend |
+| `JWT_ACCESS_SECRET` | — | Main Backend's `JWT_ACCESS_SECRET`; verifies the forwarded organizer token (§1). Unset: dashboard lookups are off |
+| `CHAT_BUSINESS_TIMEOUT_SECONDS` | `8` | Timeout of each dashboard lookup (§4C) |
 | `CHAT_EMIT_CUSTOMER_ID` | `true` | See §4 |
 | `CHAT_LLM_TIMEOUT_SECONDS` | `25` | Model budget per turn |
 | `REDIS_URL` | — | Shared idempotency store (§5). Required when replicas run on more than one host |

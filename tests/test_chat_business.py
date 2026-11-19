@@ -408,3 +408,152 @@ def test_main_backend_tokens_are_what_requester_token_expects():
                "sessionId": "6b0000000000000000000777", "tokenType": "access", "isPlatformAdmin": False, "exp": int(time.time()) + 900}
     token = jwt.encode(payload, TEST_JWT_SECRET, algorithm="HS256")
     assert requester_token({"requester": dict(REQUESTER), "organizationId": ORG}, f"Bearer {token}") == token
+
+
+EMAIL = "Subject: How to Become a Successful Setter\n\nHi [Name],\n\nYour first call has been scheduled for Friday. Ask open questions and listen.\n\nBest,\n[Your Name]"
+KONGKON_DRAFT = {
+    "id": "chat-draft-task-kongkon", "kind": "TASK", "status": "NEEDS_CLARIFICATION", "revision": 1,
+    "payload": {"title": "Follow up with Kongkon"},
+    "questions": [{"id": "task-due-date--on-2026-10-18", "field": "dueDate", "question": "What time on October 18, 2026 is the task due?", "inputType": "datetime", "required": True}],
+}
+
+
+def test_content_only_requests_are_answered_with_the_content(service):
+    service.llm = ScriptedLLM([_turn("CHAT", "Here are three ads to start from:", deliverable="Ad 1 - Headline: Stop losing leads\nBody: ...")])
+
+    body = _ok(service, _asks("create marketing ads"))
+
+    assert body["result"] == {"type": "MESSAGE"}
+    assert body["reply"]["content"] == "Here are three ads to start from:\n\nAd 1 - Headline: Stop losing leads\nBody: ..."
+    system = service.llm.calls[0]["system"]
+    assert "Put the finished content" in system and "deliverable" in str(service.llm.calls[0]["tools"])
+
+
+def test_an_email_draft_is_written_and_its_send_task_prepared_in_one_turn(service):
+    """Mail drafting is both: the email now, in the reply, and a task to send it -
+    a new task, even while an unrelated task draft is open and no draft_ref is given."""
+    service.llm = ScriptedLLM([_turn(
+        "TASK", "Here's a first draft. The task to send it is ready for your review.", "PROPOSAL",
+        task={"title": "Send email: How to Become a Successful Setter", "department": "SALES"}, deliverable=EMAIL,
+    )])
+
+    body = _ok(service, _request("Draft an email about how to be a setter", requester=dict(REQUESTER), pendingDrafts=[KONGKON_DRAFT]))
+
+    result = body["result"]
+    assert result["type"] == "TASK_PROPOSAL"
+    assert result["draftId"] != KONGKON_DRAFT["id"]  # new work, the Kongkon draft is untouched
+    assert result["proposal"]["title"] == "Send email: How to Become a Successful Setter"
+    assert result["proposal"]["description"] == f"Draft:\n{EMAIL}"
+    # The email is in the reply whole; "has been scheduled" inside it is content, not a claim.
+    assert body["reply"]["content"] == f"Here's a first draft. The task to send it is ready for your review.\n\n{EMAIL}"
+
+
+def test_an_email_written_as_chat_also_gets_its_send_task(service):
+    """The model only labels the content; the service prepares the task to send it."""
+    service.llm = ScriptedLLM([_turn("CHAT", "Here's a first draft. Tell me who it's for and I'll tailor it.",
+                                     deliverable=EMAIL, deliverable_kind="EMAIL")])
+
+    body = _ok(service, _request("its about how to be a setter", requester=dict(REQUESTER), pendingDrafts=[KONGKON_DRAFT]))
+
+    result = body["result"]
+    assert result["type"] == "TASK_PROPOSAL" and result["draftId"] != KONGKON_DRAFT["id"]
+    assert result["proposal"]["title"] == "Send email: How to Become a Successful Setter"  # from the Subject line
+    assert result["proposal"]["description"] == f"Draft:\n{EMAIL}"
+    assert body["reply"]["content"] == (
+        "Here's a first draft. Tell me who it's for and I'll tailor it.\n\n"
+        f"I've also prepared a task to send it, ready for your review.\n\n{EMAIL}"
+    )
+
+
+def test_content_attached_to_an_unrelated_open_draft_becomes_its_own_task(service):
+    """Live: "its about how to be a setter" was read as answering the Kongkon follow-up."""
+    service.llm = ScriptedLLM([_turn("TASK", "Here's the email.", "CLARIFICATION", draft_ref=KONGKON_DRAFT["id"],
+                                     asked_fields=["dueDate"], task={"title": "Follow up with Kongkon"},
+                                     deliverable=EMAIL, deliverable_kind="EMAIL", deliverable_title="Becoming a setter")])
+
+    body = _ok(service, _request("its about how to be a setter", requester=dict(REQUESTER), pendingDrafts=[KONGKON_DRAFT]))
+
+    result = body["result"]
+    assert result["type"] == "TASK_PROPOSAL" and result["draftId"] != KONGKON_DRAFT["id"]
+    assert result["proposal"]["title"] == "Send email: Becoming a setter"
+
+
+@pytest.mark.parametrize("kind, title, department", [
+    ("SOCIAL_POST", "Publish post: New product launch", "MARKETING"),
+    ("AD", "Launch ad: New product launch", "MARKETING"),
+])
+def test_posts_and_ads_get_a_marketing_task(service, kind, title, department):
+    service.llm = ScriptedLLM([_turn("CHAT", "Here you go.", deliverable="Big news: ...", deliverable_kind=kind, deliverable_title="New product launch")])
+
+    proposal = _ok(service, _asks("Write a post about our new product"))["result"]["proposal"]
+
+    assert proposal["title"] == title and proposal["department"] == department
+
+
+def test_plans_and_ideas_stay_a_conversation(service):
+    service.llm = ScriptedLLM([_turn("CHAT", "Here's a plan:", deliverable="1. Pipeline review ...", deliverable_kind="OTHER")])
+
+    body = _ok(service, _asks("make a sales plan for next quarter"))
+
+    assert body["result"] == {"type": "MESSAGE"}
+    assert body["reply"]["content"] == "Here's a plan:\n\n1. Pipeline review ..."
+
+
+def test_dates_inside_requested_content_do_not_become_a_due_date_question(service):
+    service.llm = ScriptedLLM([_turn("TASK", "Here's the invite email; the send task is ready for your review.", "PROPOSAL",
+                                     draft_ref="NEW", task={"title": "Send email: Friday launch invite"}, deliverable="Join us on Friday!")])
+
+    body = _ok(service, _asks("Write an email inviting customers to our launch on Friday"))
+
+    assert body["result"]["type"] == "TASK_PROPOSAL"
+
+
+def test_content_already_in_the_reply_is_not_repeated(service):
+    service.llm = ScriptedLLM([_turn("CHAT", f"Here it is:\n\n{EMAIL}", deliverable=EMAIL)])
+
+    body = _ok(service, _asks("Draft an email about how to be a setter, I'll send it myself"))
+
+    assert body["reply"]["content"].count("Subject:") == 1
+
+
+def test_a_task_whose_date_the_model_dropped_asks_for_it(service):
+    """Live, the model once returned "pay the office rent on the 1st" with no due date."""
+    service.llm = ScriptedLLM([_turn("TASK", "The task proposal is ready for your review.", "PROPOSAL", draft_ref="NEW", task={"title": "Pay the office rent"})])
+
+    body = _ok(service, _asks("remind me to pay the office rent on the 1st"))
+
+    assert body["result"]["type"] == "CLARIFICATION"
+    assert [q["id"] for q in body["result"]["questions"]] == ["task-due-date"]
+
+
+@pytest.mark.parametrize("content, dated", [
+    ("pay rent on the 1st", True), ("by Friday", True), ("on Dec 1", True), ("on 3 March", True),
+    ("by 2026-12-01", True), ("in 3 days", True), ("tomorrow", True), ("on 12/1", True),
+    ("call Acme", False), ("I may need to call Acme", False), ("review the Q3 numbers", False), ("send 3 offers", False),
+])
+def test_date_mentions_are_recognised(content, dated):
+    from src.chat_turn import _DATE_MENTION_RE
+
+    assert bool(_DATE_MENTION_RE.search(content)) is dated
+
+
+def test_an_email_written_into_the_reply_still_gets_its_send_task(service):
+    """The model sometimes puts the email in `reply` and leaves `deliverable` empty."""
+    service.llm = ScriptedLLM([_turn("CHAT", f"Here's a polished email draft for Kongkon:\n\n{EMAIL}")])
+
+    body = _ok(service, _asks("draft a mail for him"))
+
+    result = body["result"]
+    assert result["type"] == "TASK_PROPOSAL"
+    assert result["proposal"]["title"] == "Send email: How to Become a Successful Setter"
+    assert result["proposal"]["description"] == f"Draft:\n{EMAIL}"
+    assert body["reply"]["content"].count("Subject:") == 1
+
+
+def test_the_answer_first_rule_reaches_the_model(service):
+    service.llm = ScriptedLLM([_turn("CHAT", "Bangladesh consumer products: an overview ...")])
+
+    _ok(service, _asks("can you please share the market analysis??"))
+
+    system = service.llm.calls[0]["system"]
+    assert "Answer first, ask after." in system and "never gets another question" in system

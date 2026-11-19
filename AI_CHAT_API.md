@@ -325,6 +325,37 @@ draft). A reply that reports what the organization or its agents did ("this
 month we've automated 12 tasks") is kept; only Laura's own claim to have
 created, scheduled or sent something is still withdrawn.
 
+Laura answers first and asks after. A question, analysis, advice or content
+request gets a full answer in the same turn, built from the conversation, the
+organizer's data and stated assumptions, with at most one or two short
+questions at the end to go deeper. She asks before answering only for what
+must not be guessed: which customer or record, an email address, a task or
+meeting date, or which pending draft is meant. An email written straight into
+the reply (a `Subject:` line) is handled like any other email draft below.
+
+Requests for content are written in the same turn, never answered with only a
+question. When the content is something to send, publish or launch, the turn
+is both a conversation and a task:
+
+| Content | Result | Task title (department) |
+|---|---|---|
+| Email | `TASK_PROPOSAL` | `Send email: <subject>` |
+| Message to someone | `TASK_PROPOSAL` | `Send message: <topic>` |
+| Social post | `TASK_PROPOSAL` | `Publish post: <topic>` (`MARKETING`) |
+| Ad copy | `TASK_PROPOSAL` | `Launch ad: <topic>` (`MARKETING`) |
+| Plan, ideas, analysis | `MESSAGE` | none |
+
+- `reply.content` holds a short lead-in, the line "I've also prepared a task
+  to send it, ready for your review.", then the complete content.
+- The task's `description` is `Draft:` followed by the same content, within
+  Main Backend's 10,000-character limit.
+- The service, not the model, decides this: the model only labels what it
+  wrote. Such a task is always new work. It never continues an unrelated open
+  draft, so "it's about how to be a setter" can no longer fill in a pending
+  follow-up's due time.
+- Dates inside the content ("invite them to Friday's launch") are not asked
+  about as the task's deadline.
+
 When the organizer's token is forwarded (§1), the model also has read-only
 lookups over the organizer's own dashboards. Nothing new was added to Main
 Backend: these are its existing organizer routes, called as the organizer, so

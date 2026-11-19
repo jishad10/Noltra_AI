@@ -1,0 +1,743 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chat API Tester</title>
+<!--
+  Manual tester for the AI chat API and the Main Backend routes it reads.
+
+  Open this file in a browser (double-click is fine). Nothing is installed or sent
+  anywhere except the two base URLs you enter. Three ways to test:
+
+  1. Through Main Backend - POST {backend}/api/v1/messages with your login token,
+     exactly as the app does. Main Backend builds the turn, forwards your token to
+     the AI service and persists the reply and any proposal.
+  2. Direct to AI - POST {ai}/api/v1/ai/chat with the shared secret. This page plays
+     Main Backend: it keeps the history and pending drafts between turns itself, and
+     can send or withhold your organizer token to compare answers with and without
+     dashboard data. Nothing is persisted anywhere.
+  3. Dashboard routes - GET the six Main Backend routes the chat reads (ROI, overview,
+     tasks, priorities, AI workforce, CRM revenue) with your token, to see the raw data
+     and confirm your role may read it.
+
+  The shared secret is kept only in this tab unless you tick "remember". Your login
+  token is kept in sessionStorage and cleared when the tab closes.
+-->
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #1d2330; --muted: #677085; --line: #dfe3ea;
+    --accent: #3d5afe; --accent-ink: #ffffff; --ok: #1b8a4b; --bad: #c62828; --warn: #a15c00;
+    --user: #e9edff; --ai: #ffffff; --code: #f1f3f7; --chip: #eef1f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #11141a; --panel: #191d25; --ink: #e6e9ef; --muted: #98a1b3; --line: #2a303b;
+      --accent: #7c8cff; --accent-ink: #0d1020; --ok: #5bd18b; --bad: #ff7b7b; --warn: #f0b35a;
+      --user: #222a44; --ai: #1d222c; --code: #12161d; --chip: #232936;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  main { display: grid; grid-template-columns: 330px minmax(0, 1fr) 380px; gap: 14px; padding: 14px; align-items: start; }
+  @media (max-width: 1250px) { main { grid-template-columns: 330px minmax(0, 1fr); } #side { grid-column: 1 / -1; } }
+  @media (max-width: 800px) { main { grid-template-columns: minmax(0, 1fr); padding: 10px; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 10px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 3px; }
+  input, select, textarea { width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--ink); font: inherit; }
+  textarea { resize: vertical; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row > * { flex: 1; }
+  .check { display: flex; gap: 6px; align-items: center; font-size: 13px; color: var(--ink); margin-top: 8px; }
+  .check input { width: auto; }
+  button { padding: 7px 12px; border-radius: 7px; border: 1px solid var(--line); background: var(--chip); color: var(--ink); font: inherit; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; }
+  .tabs button.active { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .muted { color: var(--muted); font-size: 12px; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 12px; background: var(--chip); margin: 2px 4px 2px 0; }
+  .pill.ok { color: var(--ok); } .pill.bad { color: var(--bad); } .pill.warn { color: var(--warn); }
+  #transcript { min-height: 300px; max-height: 62vh; overflow: auto; padding: 4px; }
+  .msg { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin: 10px 0; }
+  .msg.USER { background: var(--user); margin-left: 15%; }
+  .msg.AI { background: var(--ai); margin-right: 8%; }
+  .msg .meta { font-size: 12px; color: var(--muted); margin-bottom: 4px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .msg .body p { margin: 0 0 8px; } .msg .body ul, .msg .body ol { margin: 0 0 8px; padding-left: 20px; }
+  .msg .live { white-space: pre-wrap; color: var(--muted); }
+  .questions { margin-top: 8px; border-top: 1px dashed var(--line); padding-top: 8px; }
+  .questions .q { margin: 6px 0; }
+  .questions .opts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+  .proposal { margin-top: 8px; font-size: 12px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  .chips button { font-size: 12px; padding: 4px 9px; border-radius: 99px; }
+  pre { background: var(--code); border: 1px solid var(--line); border-radius: 8px; padding: 10px; overflow: auto; max-height: 420px; font: 12px/1.45 ui-monospace, Consolas, monospace; margin: 0; white-space: pre-wrap; word-break: break-word; }
+  #events { max-height: 300px; }
+  .composer { display: flex; gap: 8px; margin-top: 10px; align-items: flex-end; }
+  .composer textarea { flex: 1; }
+  .drafts .d { border: 1px solid var(--line); border-radius: 8px; padding: 8px; margin: 6px 0; font-size: 12px; }
+  .hidden { display: none !important; }
+  .err { color: var(--bad); font-size: 13px; margin-top: 6px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Chat API Tester</h1>
+  <span class="sub">POST /api/v1/ai/chat · Main Backend messages · dashboard routes</span>
+</header>
+
+<main>
+  <!-- ======================= Left: connection and identity ======================= -->
+  <section>
+    <div class="card">
+      <h2>Services</h2>
+      <label for="aiUrl">AI service URL</label>
+      <input id="aiUrl" placeholder="https://si.noltra.ai">
+      <label for="backendUrl">Main Backend URL</label>
+      <input id="backendUrl" placeholder="https://api.noltra.ai">
+      <label for="secret">Shared secret (x-ai-actions-secret, direct mode only)</label>
+      <input id="secret" type="password" autocomplete="off">
+      <div class="check"><input id="rememberSecret" type="checkbox"><span>Remember secret in this browser</span></div>
+      <div class="row" style="margin-top:10px">
+        <button id="checkHealth">Check AI health</button>
+      </div>
+      <div id="healthOut" class="muted" style="margin-top:6px"></div>
+    </div>
+
+    <div class="card">
+      <h2>Sign in (Main Backend)</h2>
+      <label for="email">Email</label>
+      <input id="email" type="email" autocomplete="username">
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="current-password">
+      <div class="row" style="margin-top:10px">
+        <button class="primary" id="login">Sign in</button>
+        <button id="logout">Sign out</button>
+      </div>
+      <label for="token">Access token (or paste one)</label>
+      <textarea id="token" rows="3" placeholder="eyJ..."></textarea>
+      <div id="tokenInfo" class="muted" style="margin-top:6px"></div>
+      <div id="loginErr" class="err"></div>
+    </div>
+
+    <div class="card">
+      <h2>Turn identity (direct mode)</h2>
+      <p class="muted" style="margin:0">Filled from the token after sign-in. In direct mode this page plays Main Backend and sends these values itself.</p>
+      <label for="orgId">organizationId</label>
+      <input id="orgId">
+      <label for="userId">requester.userId</label>
+      <input id="userId">
+      <label for="userName">requester.name</label>
+      <input id="userName">
+      <div class="row">
+        <div><label for="tz">Timezone</label><input id="tz"></div>
+        <div><label for="lang">Language</label><input id="lang" value="en"></div>
+      </div>
+      <label for="agentId">Agent id / name / type</label>
+      <div class="row">
+        <input id="agentId" placeholder="24-hex id">
+        <input id="agentName" value="Laura">
+      </div>
+      <input id="agentType" value="CHIEF_OF_STAFF" style="margin-top:6px">
+    </div>
+  </section>
+
+  <!-- ======================= Middle: chat ======================= -->
+  <section>
+    <div class="card">
+      <div class="tabs" id="tabs">
+        <button data-tab="backend" class="active">Through Main Backend</button>
+        <button data-tab="direct">Direct to AI</button>
+        <button data-tab="routes">Dashboard routes</button>
+      </div>
+
+      <div id="tab-backend">
+        <p class="muted">Sends <code>POST {backend}/api/v1/messages</code> with <code>Accept: text/event-stream</code> and your token, as the app does. Replies and proposals are saved in Main Backend.</p>
+      </div>
+      <div id="tab-direct" class="hidden">
+        <p class="muted">Sends <code>POST {ai}/api/v1/ai/chat</code> itself. History and pending drafts are kept on this page only.</p>
+        <div class="row">
+          <div class="check"><input id="sendToken" type="checkbox" checked><span>Forward organizer token (dashboard lookups)</span></div>
+          <div class="check"><input id="useSse" type="checkbox" checked><span>Stream (SSE)</span></div>
+        </div>
+      </div>
+      <div id="tab-routes" class="hidden">
+        <p class="muted">Calls Main Backend's organizer routes with your token: the same data the chat reads.</p>
+        <div class="row">
+          <div><label for="roiRange">ROI range</label>
+            <select id="roiRange"><option>7_DAYS</option><option selected>30_DAYS</option><option>90_DAYS</option></select></div>
+          <div><label for="days">Days (overview / workforce)</label><input id="days" type="number" min="1" max="30" value="7"></div>
+          <div><label for="groupBy">CRM revenue by</label>
+            <select id="groupBy"><option>stage</option><option>month</option></select></div>
+        </div>
+        <div class="chips" id="routeButtons"></div>
+        <div id="routeErr" class="err"></div>
+        <pre id="routeOut" class="muted">Pick a route.</pre>
+      </div>
+
+      <div id="chatArea">
+        <div class="row" style="justify-content:space-between">
+          <span id="convInfo" class="muted">New conversation</span>
+          <span style="flex:0 0 auto"><button id="newConv">New conversation</button></span>
+        </div>
+        <div id="transcript"></div>
+        <div class="chips" id="presets"></div>
+        <div class="composer">
+          <textarea id="input" rows="2" placeholder="Message Laura... (Ctrl+Enter to send)"></textarea>
+          <button class="primary" id="send">Send</button>
+          <button id="stop" disabled>Stop</button>
+        </div>
+        <div id="sendErr" class="err"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= Right: inspection ======================= -->
+  <section id="side">
+    <div class="card">
+      <h2>Last turn</h2>
+      <div id="checks" class="muted">No turn yet.</div>
+    </div>
+    <div class="card">
+      <h2>Pending drafts <span class="muted">(direct mode)</span></h2>
+      <div id="drafts" class="drafts muted">None.</div>
+    </div>
+    <div class="card">
+      <h2>Events</h2>
+      <pre id="events">-</pre>
+    </div>
+    <div class="card">
+      <h2>Last request / response</h2>
+      <div class="tabs" id="rawTabs">
+        <button data-raw="response" class="active">Response</button>
+        <button data-raw="request">Request</button>
+      </div>
+      <pre id="raw">-</pre>
+    </div>
+  </section>
+</main>
+
+<script>
+(() => {
+  'use strict';
+
+  // ------------------------------------------------------------------ helpers
+  const $ = (id) => document.getElementById(id);
+  const store = {
+    get(area, key) { try { return window[area].getItem(key); } catch { return null; } },
+    set(area, key, value) { try { value == null ? window[area].removeItem(key) : window[area].setItem(key, value); } catch { /* storage blocked */ } },
+  };
+  const hex24 = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('');
+  const nowIso = () => new Date().toISOString();
+  const trimUrl = (value) => value.trim().replace(/\/+$/, '').replace(/\/api(\/v1)?$/, '');
+  const pretty = (value) => JSON.stringify(value, null, 2);
+
+  function el(tag, attrs = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs)) {
+      if (key === 'class') node.className = value;
+      else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+      else node.setAttribute(key, value);
+    }
+    for (const child of children.flat()) if (child != null) node.append(child.nodeType ? child : String(child));
+    return node;
+  }
+
+  // The reply is a small HTML fragment (p, br, ul, ol, li, strong). Rebuild it from an
+  // allow-list so nothing else can render, whatever the server sent.
+  const ALLOWED = new Set(['P', 'BR', 'UL', 'OL', 'LI', 'STRONG']);
+  function safeHtml(html) {
+    const doc = new DOMParser().parseFromString(`<div>${html}</div>`, 'text/html');
+    const copy = (from, to) => {
+      for (const node of from.childNodes) {
+        if (node.nodeType === Node.TEXT_NODE) to.append(node.textContent);
+        else if (node.nodeType === Node.ELEMENT_NODE) {
+          if (ALLOWED.has(node.tagName)) copy(node, to.appendChild(document.createElement(node.tagName)));
+          else copy(node, to);
+        }
+      }
+      return to;
+    };
+    return copy(doc.body.firstChild, document.createElement('div'));
+  }
+  const plain = (html) => safeHtml(html).textContent;
+
+  function decodeJwt(token) {
+    try {
+      const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+      return JSON.parse(decodeURIComponent(escape(atob(part.padEnd(part.length + (4 - part.length % 4) % 4, '=')))));
+    } catch { return null; }
+  }
+
+  // ------------------------------------------------------------------ settings
+  const FIELDS = ['aiUrl', 'backendUrl', 'orgId', 'userId', 'userName', 'tz', 'lang', 'agentId', 'agentName', 'agentType', 'email'];
+  const DEFAULTS = { aiUrl: 'https://si.noltra.ai', backendUrl: 'https://api.noltra.ai', tz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', agentId: hex24() };
+  for (const id of FIELDS) {
+    $(id).value = store.get('localStorage', `chatTester.${id}`) ?? DEFAULTS[id] ?? $(id).value;
+    $(id).addEventListener('change', () => store.set('localStorage', `chatTester.${id}`, $(id).value));
+  }
+  $('rememberSecret').checked = store.get('localStorage', 'chatTester.secret') != null;
+  $('secret').value = store.get('localStorage', 'chatTester.secret') || store.get('sessionStorage', 'chatTester.secret') || '';
+  const saveSecret = () => {
+    store.set('sessionStorage', 'chatTester.secret', $('secret').value || null);
+    store.set('localStorage', 'chatTester.secret', $('rememberSecret').checked ? $('secret').value : null);
+  };
+  $('secret').addEventListener('change', saveSecret);
+  $('rememberSecret').addEventListener('change', saveSecret);
+
+  const ai = () => trimUrl($('aiUrl').value || DEFAULTS.aiUrl);
+  const backend = () => trimUrl($('backendUrl').value || DEFAULTS.backendUrl);
+  const token = () => $('token').value.trim().replace(/^Bearer\s+/i, '');
+
+  // ------------------------------------------------------------------ state
+  const state = {
+    tab: 'backend',
+    backendConversationId: null,
+    direct: { conversationId: hex24(), messages: [], drafts: {} },
+    controller: null,
+    last: { request: null, response: null },
+    rawView: 'response',
+  };
+
+  // ------------------------------------------------------------------ token & sign-in
+  function showToken() {
+    const value = token();
+    store.set('sessionStorage', 'chatTester.token', value || null);
+    const claims = value ? decodeJwt(value) : null;
+    if (!value) { $('tokenInfo').textContent = 'No token: direct mode runs without dashboard lookups; backend mode needs one.'; return; }
+    if (!claims) { $('tokenInfo').textContent = 'Not a readable JWT.'; return; }
+    const expires = claims.exp ? new Date(claims.exp * 1000) : null;
+    const expired = expires && expires < new Date();
+    $('tokenInfo').replaceChildren(
+      el('span', { class: 'pill' }, `role ${claims.role || '?'}`),
+      el('span', { class: `pill ${claims.tokenType === 'access' ? 'ok' : 'bad'}` }, `type ${claims.tokenType || '?'}`),
+      el('span', { class: `pill ${expired ? 'bad' : 'ok'}` }, expires ? `${expired ? 'expired' : 'expires'} ${expires.toLocaleTimeString()}` : 'no exp'),
+    );
+    if (claims.organizationId && !$('orgId').value) $('orgId').value = claims.organizationId;
+    if (claims.sub && !$('userId').value) $('userId').value = claims.sub;
+    for (const id of ['orgId', 'userId']) store.set('localStorage', `chatTester.${id}`, $(id).value);
+  }
+  $('token').value = store.get('sessionStorage', 'chatTester.token') || '';
+  $('token').addEventListener('input', showToken);
+  showToken();
+
+  $('login').onclick = async () => {
+    $('loginErr').textContent = '';
+    try {
+      const body = await http(`${backend()}/api/v1/auth/login`, { method: 'POST', json: { email: $('email').value.trim(), password: $('password').value } });
+      const data = body.data || body;
+      if (!data.accessToken) throw new Error('No accessToken in the login response.');
+      $('token').value = data.accessToken;
+      const user = data.user || {};
+      $('orgId').value = user.organizationId || $('orgId').value;
+      $('userId').value = user.id || user._id || $('userId').value;
+      $('userName').value = [user.firstName, user.lastName].filter(Boolean).join(' ') || $('userName').value;
+      if (user.timezone) $('tz').value = user.timezone;
+      for (const id of ['orgId', 'userId', 'userName', 'tz', 'email']) store.set('localStorage', `chatTester.${id}`, $(id).value);
+      $('password').value = '';
+      showToken();
+    } catch (error) { $('loginErr').textContent = error.message; }
+  };
+  $('logout').onclick = () => { $('token').value = ''; showToken(); };
+
+  $('checkHealth').onclick = async () => {
+    $('healthOut').textContent = 'Checking...';
+    try {
+      const body = await http(`${ai()}/health`);
+      $('healthOut').textContent = `${body.status} · model ${body.llm_model} · configured ${body.llm_configured}`;
+    } catch (error) { $('healthOut').textContent = error.message; }
+  };
+
+  async function http(url, { method = 'GET', json, headers = {}, auth = false } = {}) {
+    const response = await fetch(url, {
+      method,
+      headers: { Accept: 'application/json', ...(json ? { 'Content-Type': 'application/json' } : {}), ...(auth ? { Authorization: `Bearer ${token()}` } : {}), ...headers },
+      body: json ? JSON.stringify(json) : undefined,
+    });
+    const text = await response.text();
+    let body = text;
+    try { body = JSON.parse(text); } catch { /* not JSON */ }
+    if (!response.ok) {
+      const detail = typeof body === 'object' && body ? [].concat(body.message || body.detail || body.code || text).join('; ') : text;
+      throw new Error(`HTTP ${response.status}: ${String(detail).slice(0, 500)}`);
+    }
+    return body;
+  }
+
+  // ------------------------------------------------------------------ tabs
+  for (const button of $('tabs').querySelectorAll('button')) {
+    button.onclick = () => {
+      state.tab = button.dataset.tab;
+      for (const b of $('tabs').querySelectorAll('button')) b.classList.toggle('active', b === button);
+      for (const name of ['backend', 'direct', 'routes']) $(`tab-${name}`).classList.toggle('hidden', name !== state.tab);
+      $('chatArea').classList.toggle('hidden', state.tab === 'routes');
+      renderTranscript();
+    };
+  }
+  for (const button of $('rawTabs').querySelectorAll('button')) {
+    button.onclick = () => {
+      state.rawView = button.dataset.raw;
+      for (const b of $('rawTabs').querySelectorAll('button')) b.classList.toggle('active', b === button);
+      renderRaw();
+    };
+  }
+  function renderRaw() {
+    const value = state.last[state.rawView];
+    $('raw').textContent = value == null ? '-' : typeof value === 'string' ? value : pretty(value);
+  }
+
+  // ------------------------------------------------------------------ dashboard routes
+  const ROUTES = [
+    ['ROI dashboard', () => `/api/v1/roi-dashboard?range=${$('roiRange').value}`],
+    ['Business overview', () => `/api/v1/organizer-dashboard/summary?days=${Math.min(30, Math.max(2, +$('days').value || 7))}`],
+    ['Task overview', () => '/api/v1/organizer-dashboard/task-overview'],
+    ['Top priorities', () => '/api/v1/organizer-dashboard/top-priorities?limit=5'],
+    ['AI workforce', () => {
+      const to = new Date(); const from = new Date(to - (Math.min(30, Math.max(1, +$('days').value || 1))) * 86400000);
+      return `/api/v1/agent-workforce/dashboard?from=${from.toISOString()}&to=${to.toISOString()}&limit=50`;
+    }],
+    ['CRM revenue', () => `/api/v1/crm/analytics/revenue?groupBy=${$('groupBy').value}`],
+    ['ROI settings', () => '/api/v1/roi-dashboard/settings'],
+  ];
+  for (const [name, path] of ROUTES) {
+    $('routeButtons').append(el('button', {
+      onclick: async () => {
+        $('routeErr').textContent = '';
+        if (!token()) { $('routeErr').textContent = 'Sign in or paste a token first.'; return; }
+        const url = backend() + path();
+        $('routeOut').textContent = `GET ${url} ...`;
+        const started = performance.now();
+        try {
+          const body = await http(url, { auth: true });
+          $('routeOut').textContent = `GET ${path()}  ·  ${Math.round(performance.now() - started)} ms\n\n${pretty(body)}`;
+        } catch (error) {
+          $('routeOut').textContent = `GET ${path()}`;
+          $('routeErr').textContent = error.message + (/HTTP 403/.test(error.message) ? '\nThis route needs an OWNER or ADMIN role.' : '');
+        }
+      },
+    }, name));
+  }
+
+  // ------------------------------------------------------------------ presets
+  const PRESETS = [
+    'Good morning',
+    'Give me an ROI report for the last month',
+    'How is my business doing this week?',
+    'Which AI agent did the most work this week?',
+    "What's my CRM pipeline by stage?",
+    'What should I focus on today?',
+    'Sales have been slow this quarter. What should I do?',
+    'create marketing ads',
+    'Write a LinkedIn post about our new product',
+    'Remind me to pay the office rent on the 1st',
+    'Schedule a Zoom meeting with Kongkon tomorrow at 3pm',
+    "What's on my calendar this week?",
+  ];
+  for (const text of PRESETS) $('presets').append(el('button', { onclick: () => { $('input').value = text; $('input').focus(); } }, text));
+
+  // ------------------------------------------------------------------ transcript
+  // Each entry: { role: 'USER' | 'AI', text?, html?, result?, meta?, live? }
+  const transcripts = { backend: [], direct: [] };
+  const entries = () => transcripts[state.tab === 'direct' ? 'direct' : 'backend'];
+
+  function renderTranscript() {
+    const list = entries();
+    $('transcript').replaceChildren(...list.map(renderEntry));
+    $('transcript').scrollTop = $('transcript').scrollHeight;
+    const id = state.tab === 'direct' ? state.direct.conversationId : state.backendConversationId;
+    $('convInfo').textContent = id ? `Conversation ${id}` : 'New conversation';
+    renderDrafts();
+  }
+
+  function renderEntry(entry) {
+    const box = el('div', { class: `msg ${entry.role}` });
+    box.append(el('div', { class: 'meta' }, entry.role === 'USER' ? 'You' : (entry.agent || 'Laura'), ...(entry.meta || []).map((m) => el('span', { class: `pill ${m.kind || ''}` }, m.text))));
+    if (entry.html != null) box.append(el('div', { class: 'body' }, safeHtml(entry.html)));
+    else if (entry.text != null) box.append(el('div', { class: entry.live ? 'body live' : 'body' }, entry.text));
+    const result = entry.result;
+    if (result?.type === 'CLARIFICATION') {
+      const questions = el('div', { class: 'questions' }, el('div', { class: 'muted' }, `Clarification for ${result.draft.kind} draft ${result.draft.id}`));
+      for (const q of result.questions || []) {
+        const options = (q.options || []).map((o) => el('button', { onclick: () => send(o.value) }, o.label));
+        questions.append(el('div', { class: 'q' }, el('div', {}, `${q.question} `, el('span', { class: 'muted' }, `[${q.field} · ${q.inputType} · ${q.id}]`)), options.length ? el('div', { class: 'opts' }, options) : null));
+      }
+      box.append(questions);
+    } else if (result && result.type !== 'MESSAGE') {
+      box.append(el('div', { class: 'proposal' }, el('strong', {}, result.type), el('pre', {}, pretty(result.proposal))));
+    }
+    if (entry.memories?.length) box.append(el('div', { class: 'proposal' }, el('span', { class: 'muted' }, 'Proposed memories'), el('pre', {}, pretty(entry.memories))));
+    return box;
+  }
+
+  function renderDrafts() {
+    const drafts = Object.values(state.direct.drafts);
+    if (!drafts.length) { $('drafts').textContent = 'None.'; return; }
+    $('drafts').replaceChildren(...drafts.map((d) => el('div', { class: 'd' },
+      el('div', {}, el('strong', {}, `${d.kind} `), el('span', { class: 'pill' }, d.status), ` rev ${d.revision}`),
+      el('div', { class: 'muted' }, d.id),
+      el('pre', {}, pretty(d.payload)),
+      ...(d.questions || []).map((q) => el('div', { class: 'muted' }, `? ${q.id}`)),
+      el('div', { class: 'row', style: 'margin-top:6px' },
+        el('button', { onclick: () => { delete state.direct.drafts[d.id]; renderDrafts(); } }, d.status === 'READY' ? 'Approve (drop)' : 'Discard')),
+    )));
+  }
+
+  $('newConv').onclick = () => {
+    if (state.tab === 'direct') { state.direct = { conversationId: hex24(), messages: [], drafts: {} }; transcripts.direct = []; }
+    else { state.backendConversationId = null; transcripts.backend = []; }
+    renderTranscript();
+  };
+
+  // ------------------------------------------------------------------ sending
+  $('send').onclick = () => send($('input').value);
+  $('input').addEventListener('keydown', (event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); send($('input').value); } });
+  $('stop').onclick = () => state.controller?.abort();
+
+  function busy(on) { $('send').disabled = on; $('stop').disabled = !on; }
+
+  async function send(raw) {
+    const content = String(raw || '').trim();
+    if (!content || state.controller) return;
+    $('sendErr').textContent = '';
+    $('input').value = '';
+    const list = entries();
+    list.push({ role: 'USER', text: content });
+    const live = { role: 'AI', text: '…', live: true, meta: [{ text: 'working' }] };
+    list.push(live);
+    renderTranscript();
+    const turn = { started: performance.now(), firstDelta: null, events: [], tools: new Set(), shown: '' };
+    $('events').textContent = '';
+    busy(true);
+    state.controller = new AbortController();
+    try {
+      const outcome = state.tab === 'direct' ? await sendDirect(content, live, turn) : await sendBackend(content, live, turn);
+      finish(live, turn, outcome);
+    } catch (error) {
+      list.splice(list.indexOf(live), 1);
+      $('sendErr').textContent = error.name === 'AbortError' ? 'Stopped.' : error.message;
+      renderTranscript();
+    } finally {
+      state.controller = null;
+      busy(false);
+    }
+  }
+
+  function onEvent(name, data, live, turn) {
+    const elapsed = Math.round(performance.now() - turn.started);
+    turn.events.push(name);
+    if (name === 'activity') {
+      if (data.tool) turn.tools.add(`${data.tool}${data.success === false ? ' ✗' : ''}`);
+      log(`${elapsed}ms  activity  ${data.stage}${data.tool ? ` [${data.tool}]` : ''}  ${data.message || ''}${data.success === false ? '  (failed)' : ''}`);
+      live.meta = [{ text: data.message || data.stage }];
+    } else if (name === 'text_delta') {
+      if (turn.firstDelta == null) turn.firstDelta = elapsed;
+      turn.shown += data.text;
+      live.text = turn.shown;
+      return renderLive(live);
+    } else if (name === 'text_reset') {
+      log(`${elapsed}ms  text_reset`);
+      turn.shown = '';
+      live.text = '…';
+    } else if (name === 'message_created') {
+      log(`${elapsed}ms  message_created  conversation ${data.conversationId || '?'}`);
+      state.backendConversationId = data.conversationId || state.backendConversationId;
+    } else {
+      log(`${elapsed}ms  ${name}`);
+    }
+    renderLive(live);
+  }
+  function renderLive(live) {
+    const nodes = $('transcript').children;
+    const index = entries().indexOf(live);
+    if (index >= 0 && nodes[index]) nodes[index].replaceWith(renderEntry(live));
+    $('transcript').scrollTop = $('transcript').scrollHeight;
+  }
+  function log(line) { $('events').textContent += ($('events').textContent ? '\n' : '') + line; $('events').scrollTop = $('events').scrollHeight; }
+
+  // Reads a text/event-stream body: `event:` / `data:` blocks, `: ping` comments ignored.
+  async function readSse(response, handle) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = done ? '' : blocks.pop();
+      for (const block of blocks) {
+        let event = 'message'; const data = [];
+        for (const line of block.split(/\r?\n/)) {
+          if (line.startsWith(':') || !line) continue;
+          if (line.startsWith('event:')) event = line.slice(6).trim();
+          else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+        }
+        if (!data.length) continue;
+        let parsed = data.join('\n');
+        try { parsed = JSON.parse(parsed); } catch { /* raw */ }
+        const stop = handle(event, parsed);
+        if (stop) { reader.cancel().catch(() => {}); return; }
+      }
+      if (done) return;
+    }
+  }
+
+  async function errorOf(response) {
+    const text = await response.text();
+    let detail = text;
+    try { const body = JSON.parse(text); detail = [].concat(body.message || body.detail || text).join('; ') + (body.code ? ` (${body.code})` : ''); } catch { /* not JSON */ }
+    return new Error(`HTTP ${response.status}: ${String(detail).slice(0, 800)}`);
+  }
+
+  // ---- 1. Through Main Backend
+  async function sendBackend(content, live, turn) {
+    if (!token()) throw new Error('Sign in (or paste a token) first: Main Backend needs your access token.');
+    const request = { startNewConversation: !state.backendConversationId, clientMessageId: crypto.randomUUID(), content };
+    if (state.backendConversationId) request.conversationId = state.backendConversationId;
+    state.last.request = { url: `${backend()}/api/v1/messages`, body: request };
+    renderRaw();
+    const response = await fetch(`${backend()}/api/v1/messages`, {
+      method: 'POST', signal: state.controller.signal,
+      headers: { Authorization: `Bearer ${token()}`, Accept: 'text/event-stream', 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+    if (!response.ok) throw await errorOf(response);
+    if (!(response.headers.get('content-type') || '').includes('text/event-stream')) {
+      const ack = await response.json();
+      throw new Error(`Main Backend answered with JSON instead of a stream (is AI streaming enabled?): ${JSON.stringify(ack).slice(0, 300)}`);
+    }
+    let result = null; let failure = null;
+    await readSse(response, (name, data) => {
+      if (name === 'result') { result = data; return true; }
+      if (name === 'error') { failure = data; return true; }
+      onEvent(name, data, live, turn);
+      return false;
+    });
+    if (failure) throw new Error(`Stream error: ${typeof failure === 'string' ? failure : pretty(failure)}`);
+    if (!result) throw new Error('The stream ended without a result.');
+    state.backendConversationId = result.conversationId || state.backendConversationId;
+    return result;
+  }
+
+  // ---- 2. Direct to AI (this page plays Main Backend)
+  function directRequest(content) {
+    const d = state.direct;
+    const message = { id: hex24(), senderType: 'USER', content, createdAt: nowIso() };
+    d.messages.push(message);
+    const recent = d.messages.slice(-50);
+    return {
+      schemaVersion: '1.0',
+      turnId: `chat-turn-${message.id}`,
+      idempotencyKey: `chat-turn-${message.id}`,
+      organizationId: $('orgId').value.trim(),
+      requester: { userId: $('userId').value.trim(), name: $('userName').value.trim() },
+      conversation: { id: d.conversationId, title: 'Chat API Tester', selectedAgent: agent() },
+      message,
+      recentMessages: recent,
+      historyPage: { included: recent.length, hasOlder: false, olderMessagesCursor: null },
+      pendingDrafts: Object.values(d.drafts),
+      context: { effectiveTimezone: $('tz').value.trim() || 'UTC', language: $('lang').value.trim() || 'en', currentTime: nowIso() },
+    };
+  }
+  function agent() {
+    return { id: $('agentId').value.trim() || DEFAULTS.agentId, name: $('agentName').value.trim() || 'Laura', type: $('agentType').value.trim() || 'CHIEF_OF_STAFF' };
+  }
+
+  async function sendDirect(content, live, turn) {
+    const missing = [['orgId', 'organizationId'], ['userId', 'requester.userId']].filter(([id]) => !$(id).value.trim()).map(([, name]) => name);
+    if (missing.length) throw new Error(`Fill in ${missing.join(' and ')} (sign in fills them).`);
+    if (!$('secret').value) throw new Error('Direct mode needs the shared secret (x-ai-actions-secret).');
+    const request = directRequest(content);
+    const withToken = $('sendToken').checked && token();
+    const stream = $('useSse').checked;
+    state.last.request = { url: `${ai()}/api/v1/ai/chat`, organizerToken: withToken ? 'sent' : 'not sent', body: request };
+    renderRaw();
+    let response;
+    try {
+      response = await fetch(`${ai()}/api/v1/ai/chat`, {
+        method: 'POST', signal: state.controller.signal,
+        headers: {
+          'Content-Type': 'application/json', Accept: stream ? 'text/event-stream' : 'application/json',
+          'x-ai-actions-secret': $('secret').value, ...(withToken ? { Authorization: `Bearer ${token()}` } : {}),
+        },
+        body: JSON.stringify(request),
+      });
+      if (!response.ok) throw await errorOf(response);
+    } catch (error) {
+      state.direct.messages.pop(); // the turn never happened
+      throw error;
+    }
+    let result = null; let failure = null;
+    if (stream) {
+      await readSse(response, (name, data) => {
+        if (name === 'result') { result = data; return true; }
+        if (name === 'error') { failure = data; return true; }
+        onEvent(name, data, live, turn);
+        return false;
+      });
+    } else {
+      result = await response.json();
+    }
+    if (failure || !result) {
+      state.direct.messages.pop();
+      throw new Error(failure ? `Stream error: ${pretty(failure)}` : 'The stream ended without a result.');
+    }
+    applyDirectResult(request, result);
+    return result;
+  }
+
+  // What Main Backend does with a result: store the AI reply in history, and keep the
+  // draft (with its questions, unchanged) as a pending draft for the next turn.
+  function applyDirectResult(request, result) {
+    const d = state.direct;
+    d.messages.push({ id: hex24(), senderType: 'AI', content: result.reply.content, createdAt: nowIso(), sourceMessageId: request.message.id, agent: result.reply.agent });
+    const r = result.result;
+    if (r.type === 'CLARIFICATION') {
+      const before = d.drafts[r.draft.id];
+      d.drafts[r.draft.id] = { id: r.draft.id, kind: r.draft.kind, status: 'NEEDS_CLARIFICATION', revision: (before?.revision || 0) + 1, payload: r.draft.payload, questions: r.questions };
+    } else if (r.type !== 'MESSAGE') {
+      const before = d.drafts[r.draftId];
+      const kind = r.type === 'TASK_PROPOSAL' ? 'TASK' : r.type === 'MEETING_PROPOSAL' ? 'MEETING' : 'CRM_RECORD_UPDATE';
+      d.drafts[r.draftId] = { id: r.draftId, kind, status: 'READY', revision: (before?.revision || 0) + 1, payload: r.proposal };
+    }
+  }
+
+  function finish(live, turn, result) {
+    const total = Math.round(performance.now() - turn.started);
+    live.live = false;
+    live.text = null;
+    live.html = result.reply?.content ?? '';
+    live.result = result.result;
+    live.memories = result.memories;
+    live.agent = result.reply?.agent?.name;
+    live.meta = [{ text: result.result?.type || '?', kind: 'ok' }, { text: `${total} ms` }];
+    state.last.response = result;
+    renderRaw();
+    renderTranscript();
+
+    const streamedMatches = !turn.shown || plain(live.html).replace(/\s+/g, ' ').trim() === turn.shown.replace(/\s+/g, ' ').trim();
+    const checks = [
+      el('span', { class: 'pill ok' }, `result ${result.result?.type}`),
+      el('span', { class: 'pill' }, `total ${total} ms`),
+      turn.firstDelta != null ? el('span', { class: 'pill' }, `first text ${turn.firstDelta} ms`) : null,
+      el('span', { class: 'pill' }, `${turn.events.length} events`),
+      turn.shown ? el('span', { class: `pill ${streamedMatches ? 'ok' : 'warn'}` }, streamedMatches ? 'streamed text = reply' : 'streamed text differs from reply') : null,
+      result.memories?.length ? el('span', { class: 'pill' }, `${result.memories.length} memories proposed`) : null,
+    ];
+    const tools = [...turn.tools];
+    const dashboards = tools.filter((t) => /^get_(roi|business|task|top|ai_work|crm_rev)/.test(t));
+    $('checks').replaceChildren(
+      el('div', {}, ...checks),
+      el('div', { style: 'margin-top:6px' }, el('span', { class: 'muted' }, 'Lookups: '), tools.length ? tools.map((t) => el('span', { class: `pill ${t.endsWith('✗') ? 'bad' : ''}` }, t)) : el('span', { class: 'muted' }, 'none')),
+      el('div', { class: 'muted', style: 'margin-top:6px' }, dashboards.length ? `Dashboard data read: ${dashboards.join(', ')}` : 'No dashboard data read this turn.'),
+    );
+  }
+
+  renderTranscript();
+})();
+</script>
+</body>
+</html>

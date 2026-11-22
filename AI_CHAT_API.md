@@ -194,6 +194,7 @@ type AiChatTurnResponse = {
     | { type: "TASK_PROPOSAL"; draftId: string; proposal: TaskPayload }
     | { type: "MEETING_PROPOSAL"; draftId: string; proposal: MeetingPayload }
     | { type: "CRM_RECORD_UPDATE_PROPOSAL"; draftId: string; proposal: CrmRecordUpdatePayload };
+  results?: Array<AiChatTurnResponse["result"]>;  // every draft of a turn that prepared several; result === results[0]; absent for one (§4D)
 };
 ```
 
@@ -330,7 +331,12 @@ request gets a full answer in the same turn, built from the conversation, the
 organizer's data and stated assumptions, with at most one or two short
 questions at the end to go deeper. She asks before answering only for what
 must not be guessed: which customer or record, an email address, a task or
-meeting date, or which pending draft is meant. An email written straight into
+meeting date, or which pending draft is meant. A name with exactly one CRM
+match is used at once and named ("I used John Carter at Acme Ltd."); the
+confirmation question still travels with any draft. Several matches, or only a
+close spelling, are asked about first. A reply that only promises work, or asks
+to confirm the single match before doing anything, is sent back to the model
+(at most twice) with the instruction to do the work in this turn. An email written straight into
 the reply (a `Subject:` line) is handled like any other email draft below.
 
 Requests for content are written in the same turn, never answered with only a
@@ -370,6 +376,15 @@ ROI dashboard, for example, is for owners and admins).
 | `get_top_priorities(limit)` | `GET /api/v1/organizer-dashboard/top-priorities?limit=1..20` | Highest-priority open tasks |
 | `get_ai_workforce(days)` | `GET /api/v1/agent-workforce/dashboard?from&to` | Each agent's runs, success rate, proposals and tasks |
 | `get_crm_revenue(group_by)` | `GET /api/v1/crm/analytics/revenue?groupBy=stage\|month` | Pipeline value and deal counts per currency |
+| `list_recent_calls_and_meetings(kind, limit)` | `GET /api/v1/call-intelligence?kind=CALL\|MEETING&limit=1..50` | Recorded calls and meetings, newest first: who with, when, what was proposed |
+| `get_call_or_meeting_details(source_type, source_id)` | `GET /api/v1/call-intelligence/{sourceId}/details?sourceType=...` | One call or meeting: summary, sentiment, customer health, notable quotes, proposals already made (no audio, no transcript) |
+| `list_pending_follow_ups(limit)` | `GET /api/v1/calendar/follow-ups?status=PENDING&limit=1..50` | Calls and meetings where a follow-up was promised and is still open |
+| `list_crm_records(object_type, provider, not_updated_for_days, limit)` | `GET /api/v1/crm/records?objectType=...&updatedTo=...&limit=1..100` | Synced CRM records with key fields and the CRM's last update; `not_updated_for_days` finds stale deals |
+
+These last four are what "what happened on my last call", "create tasks from
+my last call", "who owes me a response" and "which deals are at risk" run on.
+Deal risk is read from the CRM's own update date, the only activity signal
+Main Backend holds for a deal, and Laura says so in the answer.
 
 - Each call is a `tool_started` / `tool_finished` activity with the lookup's
   name as `tool` (for example "Pulling your ROI dashboard").
@@ -385,6 +400,38 @@ ROI dashboard, for example, is for owners and admins).
   guessed. Each call has its own timeout (`CHAT_BUSINESS_TIMEOUT_SECONDS`).
 - The queued JSON transport (`AI_CHAT_TURN_JOB`) sends no token, so there the
   dashboards are off and the rest of the turn is unchanged.
+
+## 4D. Several pieces of work in one turn
+
+"Follow up with John tomorrow, update his CRM and schedule a meeting next
+week" is prepared whole, in one turn: three drafts, each for approval.
+
+- The response carries every draft in `results` (2 to 6 entries, each the same
+  shape as `result`); `result` is always `results[0]`, so an older Main Backend
+  that reads only `result` still ingests one. A turn with one draft has no
+  `results`.
+- Draft ids stay stable per message: the first is `chat-draft-{kind}-{messageId}`,
+  the others `chat-draft-{kind}-{messageId}-2`, `-3`, ... A replay returns the same ids.
+- The reply ends with an "Also prepared:" list naming each further draft and,
+  for one that still needs something, its first question. Those questions are
+  answered in later turns through `pendingDrafts`, as for any draft.
+- A multi-step request ("get Acme ready for closing") works the same way: Laura
+  reads the customer's context, recent calls and meetings, CRM records, calendar
+  and business memory first, then returns every resulting draft in `results`
+  (follow-up emails with their send tasks, internal tasks, the CRM update) with
+  the reply as the executive summary: where things stand, what is missing, what
+  was prepared, what to do next. "Prepare me for tomorrow's meeting" is a
+  `MESSAGE`: the meeting, its attendees' history and open items as a brief.
+- Dates in the message are not assigned to a further draft that lacks one; that
+  draft asks for its own date.
+- Main Backend ingests each entry of `results` as its own proposal
+  (`ai-chat-turn.service.ts`), returning `proposals` beside the first `proposal`.
+
+Task planning rides on the same proposal: when the organizer asks Laura to plan
+or break down a task, the `TASK` payload carries suggested `subtasks` (a
+checklist), `dependencies`, `requiredAttachments`, a `reminder` and a `dueDate`
+with the reason in the reply. The Add Task form can send its title and
+description as a chat turn and show these as suggestions.
 
 ## 5. Idempotency
 

@@ -342,7 +342,7 @@ def test_model_can_search_the_crm_and_sees_the_results(service):
     assert "CRM and calendar lookups" in first["system"]
     tool_message = second["messages"][-1]
     assert tool_message["role"] == "tool" and "amit@acme.com" in tool_message["content"]
-    assert "confirm which customer" in tool_message["content"]
+    assert "One match: use it now" in tool_message["content"]
 
 
 def test_customer_context_only_loads_ids_a_search_returned(service):
@@ -611,10 +611,15 @@ def test_a_side_question_is_answered_not_replaced_by_an_earlier_customer_questio
     assert body["reply"]["content"] == "There are no events on your calendar this week."
 
 
-def test_a_customer_named_in_the_message_is_still_confirmed_first(service):
+def test_a_single_crm_match_is_used_and_named_not_asked_about(service):
+    """One exact match: the answer stands and says which record it used (several
+    matches still ask first - see test_question_about_a_customer_confirms_before_answering)."""
     service.context.customers = {"monir": [MONIR_ROW]}
     service.llm = ScriptedLLM([_turn("CHAT", "Monir's deal is in negotiation.", customer_mentions=["Monir"])])
 
     body = _ok(service, _with_requester("how is the deal with Monir going?"))
 
-    assert body["reply"]["content"].startswith("I found Monir Hossain (Bd Calling It, monir.bdcalling@gmail.com) in your CRM.")
+    assert body["reply"]["content"] == (
+        "Monir's deal is in negotiation.\n\n"
+        "I used Monir Hossain (Bd Calling It, monir.bdcalling@gmail.com) from your CRM for Monir; tell me if you meant someone else."
+    )

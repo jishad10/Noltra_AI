@@ -122,9 +122,13 @@ email), plus `{ "label": "None of these", "value": "NONE" }`.
   invitee, their email goes into `invitees` without asking again.
 - The same customer is not asked about again later in the conversation.
 
-For a `MESSAGE` result (a plain question such as "How is John doing?"), the
-confirmation is asked in `reply.content` only, because `MESSAGE` carries no
-questions.
+For a `MESSAGE` result (a plain question such as "How is John doing?"):
+with exactly one CRM match Laura answers from it and ends with
+`I used John Carter (Acme Ltd., john@acme.test) from your CRM for John; tell me
+if you meant someone else.`; with several matches, or only a close spelling,
+she asks which one in `reply.content` before answering, because `MESSAGE`
+carries no questions. Drafts (task, meeting, CRM update) always carry the
+confirmation question, also for a single match.
 
 ### 3.2 Meeting invitee without an email: `field: "invitees"`
 

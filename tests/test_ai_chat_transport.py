@@ -570,13 +570,13 @@ def test_a_reply_that_only_promises_a_lookup_is_sent_back(service):
     assert nudge["role"] == "tool" and "only promises to look something up" in nudge["content"]
 
 
-def test_promise_guard_runs_only_once(service):
-    service.llm = ScriptedLLM([_turn("CHAT", "Let me check that."), _turn("CHAT", "Let me check that.")])
+def test_promise_guard_runs_at_most_twice(service):
+    service.llm = ScriptedLLM([_turn("CHAT", "Let me check that.")] * 3)
 
     body = _ok(service, _with_requester("Anything new?"))
 
     assert body["reply"]["content"] == "Let me check that."
-    assert len(service.llm.calls) == 2
+    assert len(service.llm.calls) == 3  # two nudges, then the reply is taken as it is
 
 
 # ---------------------------------------------------------------------------

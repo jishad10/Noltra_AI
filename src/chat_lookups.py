@@ -199,8 +199,9 @@ LOOKUP_TOOL_SPECS: list[dict[str, Any]] = [
             "name": GET_CUSTOMER,
             "description": (
                 "Load one customer's profile, CRM summary, open tasks, upcoming meetings, recent calls, "
-                "health and notes. Only for a customer id returned by search_customers in this turn, "
-                "and only once the organizer has confirmed that customer. Read-only."
+                "health and notes. Only for a customer id returned by search_customers in this turn. "
+                "When the search found exactly one match, load it right away and say which record you used; "
+                "when it found several, ask which one first. Read-only."
             ),
             "parameters": {"type": "object", "properties": {"customer_id": {"type": "string"}}, "required": ["customer_id"]},
         },
@@ -278,11 +279,14 @@ class LookupSession:
             body = await scope.client.search_customers(scope.organization_id, scope.requester_user_id, query.strip(), limit=_SEARCH_LIMIT if query.strip() else _LIST_LIMIT)
             candidates, total = parse_customers(body)
             self.customer_ids.update(c.id for c in candidates)
-            return {
-                "total": total,
-                "customers": [c.as_fact() for c in candidates],
-                "rule": "Ask the organizer to confirm which customer they mean before relying on one, even when there is only one match.",
-            }
+            if len(candidates) == 1:
+                rule = ("One match: use it now (get_customer_context, the work, the answer) and name the record you used in one line. "
+                        "Do not stop to ask; the organizer confirms it on any draft.")
+            elif candidates:
+                rule = "Several matches: list them (name, company, email) and ask which one before relying on any."
+            else:
+                rule = "No match: say so; never invent a customer."
+            return {"total": total, "customers": [c.as_fact() for c in candidates], "rule": rule}
         if name == GET_CUSTOMER:
             customer_id = args.get("customer_id")
             if customer_id not in self.customer_ids:
@@ -361,6 +365,9 @@ class Prefetched:
     checked_start: str | None = None
     # Schema and record of a proposed CRM update; None when not checked.
     crm: CrmFacts | None = None
+    # The same, per (provider, object type, external id), for every CRM update a
+    # multi-piece turn prepares; `crm` is the first piece's.
+    crm_facts: dict[tuple[str | None, str | None, str | None], CrmFacts] = field(default_factory=dict)
 
 
 async def _search(scope: LookupScope, name: str) -> CustomerMatches | None:
@@ -611,13 +618,17 @@ def customer_confirm_question(name: str, slug: str, matches: CustomerMatches) ->
         return _q(f"{CUSTOMER_QUESTION_PREFIX}{slug}", "customer", f"I couldn't find {name} in your CRM. Did you mean {lines}?", "choice", options)
     if len(matches.candidates) == 1:
         only = matches.candidates[0]
-        return _q(
+        question = _q(
             f"{CUSTOMER_QUESTION_PREFIX}{slug}",
             "customer",
             f"I found {only.describe()} in your CRM. Is this the {name} you mean?",
             "choice",
             [{"label": f"Yes, {only.name}"[:200], "value": value(only)}, {"label": "No, someone else", "value": NONE_OF_THESE}],
         )
+        # One exact match: a plain answer may use it and say so instead of stopping
+        # to ask (a draft still carries the question for the organizer to confirm).
+        question["_single"] = f"I used {only.describe()} from your CRM for {name}; tell me if you meant someone else."
+        return question
     shown = matches.candidates[:_MAX_CHOICES]
     lines = "; ".join(f"{i}) {c.describe()}" for i, c in enumerate(shown, start=1))
     text = f'I found {matches.total} matches for "{name}" in your CRM: {lines}.'
@@ -666,12 +677,16 @@ def resolve_customers(
 
     declined_names = {name.lower() for name in declined}
     slugs: set[str] = set()
+    questioned: set[str] = set()
     for name in mentions[:_MAX_MENTIONS]:
         matches = customers.get(name.lower())
         if matches is None:
             continue  # not searched or the search failed: claim nothing
         if any(c.id in done or c.describe() in attached_text for c in matches.candidates):
             continue
+        if matches.candidates and all(c.id in questioned for c in matches.candidates):
+            continue  # "John" and "Acme" found the same record: one question is enough
+        questioned.update(c.id for c in matches.candidates)
         if name.lower() in declined_names and any(c.describe() in offered_text for c in matches.candidates):
             continue
         if not matches.candidates:

@@ -153,6 +153,7 @@
         <button data-tab="backend" class="active">Through Main Backend</button>
         <button data-tab="direct">Direct to AI</button>
         <button data-tab="routes">Dashboard routes</button>
+        <button data-tab="analysis">Meeting / call analysis</button>
       </div>
 
       <div id="tab-backend">
@@ -177,6 +178,28 @@
         <div class="chips" id="routeButtons"></div>
         <div id="routeErr" class="err"></div>
         <pre id="routeOut" class="muted">Pick a route.</pre>
+      </div>
+
+      <div id="tab-analysis" class="hidden">
+        <p class="muted">Sends a transcript to <code>POST {ai}/api/v1/ai/jobs/analyze-source</code> with the shared secret - the request Main Backend makes after a call or meeting. Uses organizationId, requester and timezone from the left. Every run gets a new jobId, so nothing is replayed from cache.</p>
+        <div class="row">
+          <div><label for="srcType">Source</label>
+            <select id="srcType">
+              <option value="GOOGLE_MEET">Google Meet</option>
+              <option value="ZOOM_MEETING">Zoom meeting</option>
+              <option value="CALL_TRANSCRIPT">Call (transcript)</option>
+            </select></div>
+          <div><label for="participants">Participants (comma separated)</label><input id="participants" value="Mahabur, Kongkon"></div>
+        </div>
+        <label for="transcript">Transcript</label>
+        <textarea id="transcript" rows="9"></textarea>
+        <div class="chips" id="samples"></div>
+        <div class="row" style="justify-content:flex-start">
+          <span style="flex:0 0 auto"><button class="primary" id="analyze">Analyze</button></span>
+          <span id="analyzeStatus" class="muted"></span>
+        </div>
+        <div id="analyzeErr" class="err"></div>
+        <div id="analysisOut"></div>
       </div>
 
       <div id="chatArea">
@@ -373,8 +396,8 @@
     button.onclick = () => {
       state.tab = button.dataset.tab;
       for (const b of $('tabs').querySelectorAll('button')) b.classList.toggle('active', b === button);
-      for (const name of ['backend', 'direct', 'routes']) $(`tab-${name}`).classList.toggle('hidden', name !== state.tab);
-      $('chatArea').classList.toggle('hidden', state.tab === 'routes');
+      for (const name of ['backend', 'direct', 'routes', 'analysis']) $(`tab-${name}`).classList.toggle('hidden', name !== state.tab);
+      $('chatArea').classList.toggle('hidden', state.tab === 'routes' || state.tab === 'analysis');
       renderTranscript();
     };
   }
@@ -422,6 +445,128 @@
     }, name));
   }
 
+  // ------------------------------------------------------------------ meeting / call analysis
+  const SAMPLES = {
+    'Sales meeting': ['GOOGLE_MEET', 'Mahabur, Kongkon',
+      "Mahabur: Thanks for joining, Kongkon. Let's go through the Q1 rollout.\n" +
+      'Kongkon: Our team likes the CRM automation, but 4,500 dollars a month is above our budget of 3,500.\n' +
+      'Mahabur: If you commit to 12 months we can do 3,900.\n' +
+      "Kongkon: That could work. I need approval from our CFO, Nadia. I'll talk to her this week.\n" +
+      'Kongkon: We want to go live by February 1st. Our sales team of 25 people needs training in January.\n' +
+      "Mahabur: We can run two training sessions in the second week of January. I'll send a training plan by Monday.\n" +
+      'Kongkon: One concern - our last vendor had poor support. What is your response time?\n' +
+      'Mahabur: Four hours for critical issues, with a dedicated account manager.\n' +
+      'Kongkon: Can you migrate our 8,000 HubSpot contacts?\n' +
+      "Mahabur: Yes, migration is included. Let's meet next Thursday on Google Meet with Nadia to finalize."],
+    'Short call': ['CALL_TRANSCRIPT', 'Mahabur, Rahim',
+      "Mahabur: Hi Rahim, just calling about the invoice.\nRahim: Yes, I got it, we'll pay by Friday.\n" +
+      "Mahabur: Great. Can you also send the updated price list?\nRahim: Sure, I'll email it today. Thanks, bye."],
+    'Team stand-up': ['ZOOM_MEETING', 'Mahabur, Sara, Tanvir',
+      "Mahabur: Quick stand-up. Sara, where are we on the website relaunch?\n" +
+      'Sara: Design is done, development is 70 percent complete, launch is still planned for December 5.\n' +
+      'Tanvir: The payment gateway integration is blocked - we are waiting for API keys from the bank.\n' +
+      "Mahabur: I'll call the bank today. Tanvir, please document the remaining steps.\n" +
+      'Sara: We also need final product photos from marketing by Monday.\n' +
+      "Mahabur: Noted. Let's review progress again on Thursday."],
+  };
+  for (const [name, [type, people, text]] of Object.entries(SAMPLES)) {
+    $('samples').append(el('button', { onclick: () => { $('srcType').value = type; $('participants').value = people; $('transcript').value = text; } }, name));
+  }
+  $('transcript').value = SAMPLES['Sales meeting'][2];
+
+  $('analyze').onclick = async () => {
+    $('analyzeErr').textContent = '';
+    const missing = [['orgId', 'organizationId'], ['secret', 'shared secret']].filter(([id]) => !$(id).value.trim()).map(([, n]) => n);
+    if (missing.length) { $('analyzeErr').textContent = `Fill in ${missing.join(' and ')} first (sign in fills organizationId).`; return; }
+    const type = $('srcType').value;
+    const sourceId = hex24();
+    const org = $('orgId').value.trim();
+    const tz = $('tz').value.trim() || 'UTC';
+    const text = $('transcript').value.trim();
+    const source = { type, id: sourceId };
+    const job = {
+      schemaVersion: '1.0',
+      jobId: `source-${type.toLowerCase()}-${sourceId}`,
+      idempotencyKey: `source-${type.toLowerCase()}-${sourceId}`,
+      organizationId: org,
+      source,
+      context: {
+        organizationId: org,
+        source,
+        occurredAt: nowIso(),
+        ...(type === 'CALL_TRANSCRIPT'
+          ? { call: { participants: $('participants').value.split(',').map((p) => p.trim()).filter(Boolean) } }
+          : { meeting: { platform: type === 'ZOOM_MEETING' ? 'ZOOM' : 'GOOGLE_MEET', participants: $('participants').value.split(',').map((p) => p.trim()).filter(Boolean), transcriptAvailable: true } }),
+        transcript: { text, segments: [], wordCount: text.split(/\s+/).filter(Boolean).length, languageCode: 'en' },
+        organization: { organizationId: org, name: 'Tester organization', timezone: tz },
+        requester: { userId: $('userId').value.trim() || undefined, name: $('userName').value.trim() || undefined },
+        effectiveTimezone: tz,
+      },
+      generatedAt: nowIso(),
+    };
+    state.last.request = { url: `${ai()}/api/v1/ai/jobs/analyze-source`, body: job };
+    renderRaw();
+    $('analyze').disabled = true;
+    $('analysisOut').replaceChildren();
+    const started = performance.now();
+    const tick = setInterval(() => { $('analyzeStatus').textContent = `Analyzing... ${Math.round((performance.now() - started) / 1000)} s`; }, 500);
+    try {
+      const result = await http(`${ai()}/api/v1/ai/jobs/analyze-source`, { method: 'POST', json: job, headers: { 'x-ai-actions-secret': $('secret').value } });
+      state.last.response = result;
+      renderRaw();
+      renderAnalysis(result, Math.round(performance.now() - started));
+      $('analyzeStatus').textContent = '';
+    } catch (error) {
+      $('analyzeStatus').textContent = '';
+      $('analyzeErr').textContent = error.message + (/HTTP 503/.test(error.message) ? '\nThe AI service could not load the agent list from Main Backend yet; try again in a moment.' : '');
+    } finally {
+      clearInterval(tick);
+      $('analyze').disabled = false;
+    }
+  };
+
+  function renderAnalysis(result, ms) {
+    const analysis = result.analysis || {};
+    const summary = typeof analysis.summary === 'string' ? analysis.summary : '';
+    const lines = summary.split('\n').filter((line) => line.trim());
+    const allBullets = lines.length > 0 && lines.every((line) => line.startsWith('- '));
+    const actions = result.actions || [];
+    const sentiment = analysis.sentimentAnalysis?.score || {};
+    const health = analysis.customerIntelligence || {};
+    const card = (title, ...children) => el('div', { class: 'msg AI', style: 'margin-right:0' }, el('div', { class: 'meta' }, title), ...children);
+
+    $('analysisOut').replaceChildren(
+      card('Summary',
+        el('div', {},
+          el('span', { class: `pill ${allBullets ? 'ok' : 'bad'}` }, allBullets ? 'bullets only' : 'not all bullet lines'),
+          el('span', { class: 'pill' }, `${lines.length} point${lines.length === 1 ? '' : 's'}`),
+          el('span', { class: 'pill' }, `${ms} ms`)),
+        el('ul', {}, lines.map((line) => el('li', {}, line.replace(/^- /, '')))),
+        el('div', { class: 'muted' }, 'As stored by Main Backend (one point per line):'),
+        el('pre', {}, summary || '(empty)')),
+      card(`Proposed actions (${actions.length})`,
+        actions.length ? actions.map((a) => el('div', { class: 'proposal' },
+          el('div', {}, el('strong', {}, a.actionType), ` ${a.payload?.title || ''} `,
+            el('span', { class: 'pill' }, `by ${a.proposedByAgent?.name || '?'}`),
+            a.confidence != null ? el('span', { class: 'pill' }, `confidence ${a.confidence}`) : null,
+            a.status ? el('span', { class: 'pill' }, a.status) : null),
+          el('pre', {}, pretty({ payload: a.payload, ...(a.clarificationQuestions?.length ? { clarificationQuestions: a.clarificationQuestions.map((q) => q.question) } : {}) })),
+        )) : el('div', { class: 'muted' }, 'None.')),
+      card('Scores',
+        el('div', {},
+          el('span', { class: 'pill' }, `positive ${sentiment.positive ?? '?'}`),
+          el('span', { class: 'pill' }, `neutral ${sentiment.neutral ?? '?'}`),
+          el('span', { class: 'pill' }, `negative ${sentiment.negative ?? '?'}`),
+          el('span', { class: 'pill' }, `health ${health.healthScore ?? '?'}`),
+          el('span', { class: `pill ${health.riskLevel === 'HIGH' ? 'bad' : health.riskLevel === 'LOW' ? 'ok' : 'warn'}` }, `risk ${health.riskLevel || '?'}`),
+          analysis.overallConfidence != null ? el('span', { class: 'pill' }, `confidence ${analysis.overallConfidence}`) : null),
+        el('div', { class: 'muted', style: 'margin-top:6px' }, 'Pattern detection'),
+        el('div', {}, Object.entries(analysis.patternDetection || {}).map(([k, v]) => el('span', { class: 'pill' }, `${k} ${v}`))),
+        el('div', { class: 'muted', style: 'margin-top:6px' }, `Classified segments (${(analysis.classifiedSegments || []).length})`),
+        el('ul', {}, (analysis.classifiedSegments || []).slice(0, 20).map((s) => el('li', {}, el('strong', {}, `${s.category} `), `${s.speaker ? s.speaker + ': ' : ''}"${s.text}"`)))),
+    );
+  }
+
   // ------------------------------------------------------------------ presets
   const PRESETS = [
     'Good morning',
@@ -458,7 +603,13 @@
     box.append(el('div', { class: 'meta' }, entry.role === 'USER' ? 'You' : (entry.agent || 'Laura'), ...(entry.meta || []).map((m) => el('span', { class: `pill ${m.kind || ''}` }, m.text))));
     if (entry.html != null) box.append(el('div', { class: 'body' }, safeHtml(entry.html)));
     else if (entry.text != null) box.append(el('div', { class: entry.live ? 'body live' : 'body' }, entry.text));
-    const result = entry.result;
+    const all = entry.results && entry.results.length > 1 ? entry.results : [entry.result];
+    if (all.length > 1) box.append(el('div', { class: 'muted', style: 'margin-top:6px' }, `${all.length} drafts in this turn`));
+    for (const result of all) renderResult(box, result);
+    return box;
+  }
+
+  function renderResult(box, result) {
     if (result?.type === 'CLARIFICATION') {
       const questions = el('div', { class: 'questions' }, el('div', { class: 'muted' }, `Clarification for ${result.draft.kind} draft ${result.draft.id}`));
       for (const q of result.questions || []) {
@@ -467,10 +618,8 @@
       }
       box.append(questions);
     } else if (result && result.type !== 'MESSAGE') {
-      box.append(el('div', { class: 'proposal' }, el('strong', {}, result.type), el('pre', {}, pretty(result.proposal))));
+      box.append(el('div', { class: 'proposal' }, el('strong', {}, `${result.type} · ${result.draftId}`), el('pre', {}, pretty(result.proposal))));
     }
-    if (entry.memories?.length) box.append(el('div', { class: 'proposal' }, el('span', { class: 'muted' }, 'Proposed memories'), el('pre', {}, pretty(entry.memories))));
-    return box;
   }
 
   function renderDrafts() {
@@ -694,14 +843,16 @@
   function applyDirectResult(request, result) {
     const d = state.direct;
     d.messages.push({ id: hex24(), senderType: 'AI', content: result.reply.content, createdAt: nowIso(), sourceMessageId: request.message.id, agent: result.reply.agent });
-    const r = result.result;
-    if (r.type === 'CLARIFICATION') {
-      const before = d.drafts[r.draft.id];
-      d.drafts[r.draft.id] = { id: r.draft.id, kind: r.draft.kind, status: 'NEEDS_CLARIFICATION', revision: (before?.revision || 0) + 1, payload: r.draft.payload, questions: r.questions };
-    } else if (r.type !== 'MESSAGE') {
-      const before = d.drafts[r.draftId];
-      const kind = r.type === 'TASK_PROPOSAL' ? 'TASK' : r.type === 'MEETING_PROPOSAL' ? 'MEETING' : 'CRM_RECORD_UPDATE';
-      d.drafts[r.draftId] = { id: r.draftId, kind, status: 'READY', revision: (before?.revision || 0) + 1, payload: r.proposal };
+    // One turn can prepare several drafts: Main Backend ingests every entry of `results`.
+    for (const r of result.results || [result.result]) {
+      if (r.type === 'CLARIFICATION') {
+        const before = d.drafts[r.draft.id];
+        d.drafts[r.draft.id] = { id: r.draft.id, kind: r.draft.kind, status: 'NEEDS_CLARIFICATION', revision: (before?.revision || 0) + 1, payload: r.draft.payload, questions: r.questions };
+      } else if (r.type !== 'MESSAGE') {
+        const before = d.drafts[r.draftId];
+        const kind = r.type === 'TASK_PROPOSAL' ? 'TASK' : r.type === 'MEETING_PROPOSAL' ? 'MEETING' : 'CRM_RECORD_UPDATE';
+        d.drafts[r.draftId] = { id: r.draftId, kind, status: 'READY', revision: (before?.revision || 0) + 1, payload: r.proposal };
+      }
     }
   }
 
@@ -711,6 +862,7 @@
     live.text = null;
     live.html = result.reply?.content ?? '';
     live.result = result.result;
+    live.results = result.results;
     live.memories = result.memories;
     live.agent = result.reply?.agent?.name;
     live.meta = [{ text: result.result?.type || '?', kind: 'ok' }, { text: `${total} ms` }];
@@ -721,6 +873,7 @@
     const streamedMatches = !turn.shown || plain(live.html).replace(/\s+/g, ' ').trim() === turn.shown.replace(/\s+/g, ' ').trim();
     const checks = [
       el('span', { class: 'pill ok' }, `result ${result.result?.type}`),
+      result.results?.length > 1 ? el('span', { class: 'pill' }, `${result.results.length} drafts`) : null,
       el('span', { class: 'pill' }, `total ${total} ms`),
       turn.firstDelta != null ? el('span', { class: 'pill' }, `first text ${turn.firstDelta} ms`) : null,
       el('span', { class: 'pill' }, `${turn.events.length} events`),

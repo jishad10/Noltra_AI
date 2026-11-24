@@ -312,7 +312,10 @@ agent; this service's master agent/orchestrator selects each action's
     }
   ],
   "analysis": {
-    "summary": "- The customer asked for a revised proposal.",
+    "summary": {
+      "text_summary": "The customer reviewed the current proposal and asked for a revised version.",
+      "bullet_point": ["The customer asked for a revised proposal."]
+    },
     "overallConfidence": 0.8,
     "sentimentAnalysis": { "score": { "positive": 40, "neutral": 50, "negative": 10 } },
     "customerIntelligence": { "healthScore": 80, "riskLevel": "LOW" },

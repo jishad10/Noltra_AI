@@ -555,36 +555,50 @@ def test_event_status_is_derived_from_event_type_and_chief_of_staff_is_allowed(s
 # ---------------------------------------------------------------------------
 
 
-def test_the_summary_is_bullet_points_one_per_line(service):
+def test_the_summary_is_a_text_summary_then_bullet_points(service):
     points = [
         "Hassan asked for the project quotation first.",
-        "- A follow-up meeting is planned for September 16.",  # a stray dash is not doubled
+        "- A follow-up meeting is planned for September 16.",  # a stray dash is not kept
         "Pricing and scope are still open.",
         "Pricing and scope are still open.",  # duplicate dropped
     ]
-    service.script(_analysis([], summary=None, summary_points=points))
+    service.script(_analysis([], summary=None, text_summary="Hassan and the team discussed the project quotation.", summary_points=points))
 
     response = service.analyze(_meet_job())
 
     assert response.status_code == 200, response.text
-    assert response.json()["analysis"]["summary"] == (
-        "- Hassan asked for the project quotation first.\n"
-        "- A follow-up meeting is planned for September 16.\n"
-        "- Pricing and scope are still open."
-    )
+    assert response.json()["analysis"]["summary"] == {
+        "text_summary": "Hassan and the team discussed the project quotation.",
+        "bullet_point": [
+            "Hassan asked for the project quotation first.",
+            "A follow-up meeting is planned for September 16.",
+            "Pricing and scope are still open.",
+        ],
+    }
     tool = service.llm.calls[0]["tools"][0]["function"]["parameters"]
-    assert "summary_points" in tool["required"] and "summary" not in tool["properties"]
+    assert {"text_summary", "summary_points"} <= set(tool["required"]) and "summary" not in tool["properties"]
 
 
-def test_a_paragraph_summary_is_split_into_bullets(service):
+def test_a_paragraph_only_summary_fills_both_halves(service):
     service.script(_analysis([], summary="Hassan wants the quotation. The meeting is on Sept. 16 at 3 p.m. Budget is approved!"))
 
     summary = service.analyze(_meet_job()).json()["analysis"]["summary"]
 
-    assert summary == "- Hassan wants the quotation.\n- The meeting is on Sept. 16 at 3 p.m.\n- Budget is approved!"
+    assert summary == {
+        "text_summary": "Hassan wants the quotation. The meeting is on Sept. 16 at 3 p.m. Budget is approved!",
+        "bullet_point": ["Hassan wants the quotation.", "The meeting is on Sept. 16 at 3 p.m.", "Budget is approved!"],
+    }
 
 
-def test_an_empty_source_summary_is_a_bullet_too(service):
+def test_points_without_a_text_summary_still_get_one(service):
+    service.script(_analysis([], summary=None, summary_points=["Quotation requested", "Meeting on Sept. 16."]))
+
+    summary = service.analyze(_meet_job()).json()["analysis"]["summary"]
+
+    assert summary == {"text_summary": "Quotation requested. Meeting on Sept. 16.", "bullet_point": ["Quotation requested", "Meeting on Sept. 16."]}
+
+
+def test_an_empty_source_summary_keeps_the_same_shape(service):
     body = service.analyze(_meet_job(transcript="")).json()
 
-    assert body["analysis"]["summary"] == "- The source contained no analyzable content."
+    assert body["analysis"]["summary"] == {"text_summary": "The source contained no analyzable content.", "bullet_point": []}

@@ -405,10 +405,18 @@ class ClassifiedSegmentOut(BaseModel):
     confidence: float | None = Field(default=None, ge=0, le=1)
 
 
+class AnalysisSummaryOut(BaseModel):
+    """A short prose overview, then organized bullet points (important information,
+    decisions, customer requests, next steps)."""
+
+    text_summary: str = Field(min_length=1, max_length=2_000)
+    bullet_point: list[str] = Field(default_factory=list, max_length=15)
+
+
 class AnalysisSnapshotOut(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    summary: str | None = Field(default=None, max_length=10_000)
+    summary: AnalysisSummaryOut | None = None
     overall_confidence: float | None = Field(default=None, alias="overallConfidence", ge=0, le=1)
     sentiment_analysis: SentimentAnalysisSnapshot = Field(alias="sentimentAnalysis")
     customer_intelligence: CustomerIntelligenceSnapshot = Field(alias="customerIntelligence")

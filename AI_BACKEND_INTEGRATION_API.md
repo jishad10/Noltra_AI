@@ -169,7 +169,14 @@ meeting that still needs a time and Hassan's email.
     }
   ],
   "analysis": {
-    "summary": "- The speaker asked for the project quotation to be sent first.\n- A follow-up project meeting with Hassan is planned for September 16.",
+    "summary": {
+      "text_summary": "The speaker asked for the project quotation first and planned a follow-up meeting with Hassan.",
+      "bullet_point": [
+        "The project quotation is the first priority.",
+        "The customer asked for the quotation to be sent before the meeting.",
+        "A follow-up project meeting with Hassan is planned for September 16."
+      ]
+    },
     "overallConfidence": 0.89,
     "sentimentAnalysis": { "score": { "positive": 35.0, "neutral": 60.0, "negative": 5.0 } },
     "customerIntelligence": { "healthScore": 78.0, "riskLevel": "LOW" },
@@ -202,7 +209,7 @@ meeting that still needs a time and Hassan's email.
 | `actions[].evidence` | `[{ "text" }]`, at most 10 items, text max 5,000 chars; may be `[]` |
 | `actions[].clarificationQuestions` | Always present; `[]` when the payload is complete; at most 10; unique `id` |
 | `analysis` | Always present |
-| `analysis.summary` | Max 10,000 chars; omitted when empty |
+| `analysis.summary` | `{ "text_summary": string, "bullet_point": string[] }`; `text_summary` max 2,000 chars; `bullet_point` at most 15 items, each max 500 chars, may be `[]`; omitted when empty |
 | `analysis.overallConfidence` | `0..1`; the mean action confidence when the model gives none and actions exist; omitted otherwise |
 | `analysis.sentimentAnalysis.score` | Three numbers `0..100` whose sum is 100 within 0.01 (normalized by the AI Backend) |
 | `analysis.customerIntelligence` | `healthScore` `0..100`; `riskLevel` one of `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` |
@@ -247,12 +254,13 @@ Question text includes the known date, so the answer can be a time alone ("3 PM"
 - **Empty source.** A meeting or call with empty transcript text, or a message
   with no text and no attachment text, returns `actions: []` without calling the
   LLM. `analysis` is then
-  `{ summary: "- The source contained no analyzable content.", sentiment 0/100/0, healthScore 50, riskLevel "LOW", patternDetection {}, classifiedSegments [] }`.
-- **Summary format.** `analysis.summary` is always bullet points, never a
-  paragraph: one point per line, each line starting with `- `, as many points
-  as the source needs (usually 3 to 7, up to 15). It is still a plain string,
-  so Main Backend stores it unchanged. To display it, split on newlines and
-  drop the leading `- `, or render it with `white-space: pre-line`.
+  `{ summary: { text_summary: "The source contained no analyzable content.", bullet_point: [] }, sentiment 0/100/0, healthScore 50, riskLevel "LOW", patternDetection {}, classifiedSegments [] }`.
+- **Summary format.** `analysis.summary` is an object: `text_summary` is a short
+  plain-prose overview (2 to 4 sentences), and `bullet_point` is the list of
+  organized points shown underneath it - important information first, then
+  decisions, customer requests, and next steps (usually 3 to 8, up to 15). Each
+  point is plain text with no leading `- ` or number. To display it, render
+  `text_summary` as a paragraph and `bullet_point` as a list.
 - **User messages.** Only requests in the latest message are proposed, plus any
   earlier user messages that `processingStatus` shows were not processed. Nothing
   already in `pendingProposals` is proposed again. A message that only answers an

@@ -6,7 +6,7 @@ from typing import Any
 from .agents import AGENTS
 from .llm import LLMClient
 from .memory import MemoryStore
-from .reply_format import bullet_summary
+from .reply_format import structured_summary
 from .tools.base import AgentTool
 from .tools.registry import ToolRegistry
 from .types import RequestContext
@@ -78,7 +78,7 @@ class RecordingAnalysisResult:
     request_id: str
     agents: list[str]
     tasks: list[ExtractedTask]
-    summary: str
+    summary: dict[str, Any] | None  # {"text_summary": str, "bullet_point": [str, ...]}
     overall_confidence: float | None
     sentiment_analysis: SentimentAnalysis
     customer_intelligence: CustomerIntelligence
@@ -160,10 +160,13 @@ ANALYSIS RULES
   looked for that signal and it was absent.
 - Base every score strictly on what's actually in the transcript - do not fabricate
   signals that aren't there.
-- summary_points: the summary of what this call/meeting was about as bullet points,
-  never a paragraph and not a transcript recap. One short, self-contained sentence
-  per key topic, decision, figure, concern, commitment or next step, in the order
-  discussed - as many points as needed, usually 3 to 7. No leading dash or number.
+- text_summary: a short overview of what this call/meeting was about, in plain prose -
+  2 to 4 sentences, no bullets, not a transcript recap.
+- summary_points: organized bullet points that sit under text_summary. Group them in
+  this order: important information (key facts, figures, concerns), then decisions
+  made, then customer requests, then next steps (who does what, by when). Skip a
+  group the transcript has nothing for. Usually 3 to 8 points. Each point is one
+  self-contained sentence with names and specifics, no leading dash, number or label.
 - overall_confidence: your confidence (0 to 1) in this analysis as a whole. Omit it
   if you have no meaningful basis to estimate it.
 - classified_segments: up to 500 short transcript excerpts worth surfacing, each
@@ -243,11 +246,18 @@ def build_analysis_tool_spec(agent_names: list[str], tools: list[AgentTool]) -> 
                         "required": ["health_score", "risk_level"],
                         "additionalProperties": False,
                     },
+                    "text_summary": {
+                        "type": "string",
+                        "description": "A short plain-prose overview of the call/meeting: 2 to 4 sentences, no bullets.",
+                    },
                     "summary_points": {
                         "type": "array",
                         "items": {"type": "string"},
                         "minItems": 1,
-                        "description": "What this call/meeting was about, as bullet points: one short sentence each, as many as needed.",
+                        "description": (
+                            "Organized bullet points under the text summary: important information first, then "
+                            "decisions, customer requests, and next steps. One short, self-contained sentence each."
+                        ),
                     },
                     "overall_confidence": {"type": "number", "minimum": 0, "maximum": 1, "description": "Confidence in this analysis as a whole. Omit if you have no meaningful basis to estimate it."},
                     "classified_segments": {
@@ -281,7 +291,7 @@ def build_analysis_tool_spec(agent_names: list[str], tools: list[AgentTool]) -> 
                         "additionalProperties": False,
                     },
                 },
-                "required": ["agents", "tasks", "summary_points", "sentiment_analysis", "customer_intelligence", "pattern_detection"],
+                "required": ["agents", "tasks", "text_summary", "summary_points", "sentiment_analysis", "customer_intelligence", "pattern_detection"],
                 "additionalProperties": False,
             },
         },
@@ -410,8 +420,8 @@ class RecordingAnalyzer:
             follow_up_requests=_clamp_optional(pd.get("follow_up_requests")),
         )
 
-        # Bullet points only; an older-style `summary` paragraph is split into points too.
-        summary = bullet_summary(payload.get("summary_points") or payload.get("summary"))[:10_000]
+        # {text_summary, bullet_point}; an older-style `summary` paragraph still fills both.
+        summary = structured_summary(payload.get("text_summary") or payload.get("summary"), payload.get("summary_points"))
         overall_confidence = _clamp_optional(payload.get("overall_confidence"), upper=1.0)
 
         segments_out: list[ClassifiedSegment] = []

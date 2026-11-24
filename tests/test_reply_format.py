@@ -83,15 +83,25 @@ def test_earlier_html_replies_reach_the_model_as_text(service):  # noqa: F811
     assert not any("<li>" in text for text in assistant)
 
 
-def test_bullet_summary_never_returns_a_paragraph():
-    from src.reply_format import bullet_summary
+def test_summary_points_are_a_clean_list():
+    from src.reply_format import summary_points
 
-    assert bullet_summary(["  Pricing agreed  ", "1) Next call Friday", "• Send the deck", "", 5]) == (
-        "- Pricing agreed\n- Next call Friday\n- Send the deck"
-    )
-    assert bullet_summary("Mr. Rahman joined. Dr. Sen asked about e.g. pricing. Deal size is 40k.") == (
-        "- Mr. Rahman joined.\n- Dr. Sen asked about e.g. pricing.\n- Deal size is 40k."
-    )
-    assert bullet_summary("- already\n- bulleted") == "- already\n- bulleted"
-    assert bullet_summary(None) == "" and bullet_summary([]) == ""
-    assert bullet_summary([f"Point {i}." for i in range(30)]).count("\n") == 14  # at most 15 points
+    assert summary_points(["  Pricing agreed  ", "1) Next call Friday", "• Send the deck", "", 5]) == [
+        "Pricing agreed", "Next call Friday", "Send the deck"
+    ]
+    assert summary_points("Mr. Rahman joined. Dr. Sen asked about e.g. pricing. Deal size is 40k.") == [
+        "Mr. Rahman joined.", "Dr. Sen asked about e.g. pricing.", "Deal size is 40k."
+    ]
+    assert summary_points("- already\n- bulleted") == ["already", "bulleted"]
+    assert summary_points(None) == [] and summary_points([]) == []
+    assert len(summary_points([f"Point {i}." for i in range(30)])) == 15  # at most 15 points
+
+
+def test_structured_summary_is_text_then_bullets():
+    from src.reply_format import structured_summary
+
+    assert structured_summary("Pricing call with Acme.", ["- Pricing agreed", "Send the deck"]) == {
+        "text_summary": "Pricing call with Acme.", "bullet_point": ["Pricing agreed", "Send the deck"]
+    }
+    assert structured_summary(None, None) is None and structured_summary("  ", []) is None
+    assert len(structured_summary("x" * 5_000, ["a"])["text_summary"]) == 2_000

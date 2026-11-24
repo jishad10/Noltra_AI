@@ -41,7 +41,7 @@ from .action_payloads import (
 )
 from .agent_catalog import AGENT_TYPES, AgentCatalogStore
 from .llm import LLMClient
-from .reply_format import bullet_summary
+from .reply_format import structured_summary
 from .timeutils import resolve_to_utc_iso8601
 
 ANALYSIS_TOOL_NAME = "submit_source_analysis"
@@ -240,11 +240,18 @@ def build_analysis_tool_spec() -> dict[str, Any]:
                             "additionalProperties": False,
                         },
                     },
+                    "text_summary": {
+                        "type": "string",
+                        "description": "A short plain-prose overview of the call/meeting: 2 to 4 sentences, no bullets.",
+                    },
                     "summary_points": {
                         "type": "array",
                         "items": {"type": "string"},
                         "minItems": 1,
-                        "description": "The summary as bullet points: one short, self-contained point each, as many as the source needs.",
+                        "description": (
+                            "Organized bullet points under the text summary: important information first, then "
+                            "decisions, customer requests, and next steps. One short, self-contained sentence each."
+                        ),
                     },
                     "overall_confidence": {"type": "number", "minimum": 0, "maximum": 1},
                     "sentiment": {
@@ -278,7 +285,7 @@ def build_analysis_tool_spec() -> dict[str, Any]:
                         },
                     },
                 },
-                "required": ["actions", "summary_points", "sentiment", "customer_health_score", "customer_risk_level", "pattern_detection"],
+                "required": ["actions", "text_summary", "summary_points", "sentiment", "customer_health_score", "customer_risk_level", "pattern_detection"],
                 "additionalProperties": False,
             },
         },
@@ -324,7 +331,14 @@ ANALYSIS
 - customer_health_score 0-100 (higher is healthier) and customer_risk_level.
 - pattern_detection: 0-100 per signal; omit a signal you cannot judge.
 - classified_segments: verbatim excerpts tagged OBJECTION, COMMITMENT, or ACTION_ITEM.
-- summary_points: the summary as bullet points, never a paragraph. One short, self-contained point per key topic, decision, figure, concern, commitment or next step, in the order discussed, including any narrative-only follow-ups. Use as many points as the source needs - usually 3 to 7, fewer for a short call, more for a long meeting. Each point is one sentence with names and specifics, no leading dash or number.
+- text_summary: a short overview of what the call/meeting was about, in plain prose -
+  2 to 4 sentences, no bullets, not a transcript recap.
+- summary_points: organized bullet points that sit under text_summary. Group them in
+  this order: important information (key facts, figures, concerns), then decisions
+  made, then customer requests, then next steps (who does what, by when - including
+  narrative-only follow-ups). Skip a group the source has nothing for. Usually 3 to 8
+  points, fewer for a short call, more for a long meeting. Each point is one
+  self-contained sentence with names and specifics, no leading dash, number or label.
 - Base everything strictly on the source.
 
 Call `{ANALYSIS_TOOL_NAME}` exactly once."""
@@ -643,11 +657,11 @@ def build_analysis(args: dict[str, Any], actions: list[dict[str, Any]]) -> dict[
     overall = _score(args.get("overall_confidence"), 1.0)
     if overall is None and actions:
         overall = round(sum(a["confidence"] for a in actions) / len(actions), 4)
-    # Bullet points only; an older-style `summary` paragraph is split into points too.
-    summary = bullet_summary(args.get("summary_points") or args.get("summary"))[:10_000]
+    # {text_summary, bullet_point}; an older-style `summary` paragraph still fills both.
+    summary = structured_summary(args.get("text_summary") or args.get("summary"), args.get("summary_points"))
     health = _score(args.get("customer_health_score"))
     return {
-        "summary": summary or None,
+        "summary": summary,
         "overallConfidence": overall,
         "sentimentAnalysis": {"score": normalize_sentiment(args.get("sentiment"))},
         "customerIntelligence": {
@@ -662,7 +676,7 @@ def build_analysis(args: dict[str, Any], actions: list[dict[str, Any]]) -> dict[
 def empty_analysis() -> dict[str, Any]:
     """A source with no analyzable content is a genuine no-action result."""
     return {
-        "summary": "- The source contained no analyzable content.",
+        "summary": {"text_summary": "The source contained no analyzable content.", "bullet_point": []},
         "sentimentAnalysis": {"score": {"positive": 0.0, "neutral": 100.0, "negative": 0.0}},
         "customerIntelligence": {"healthScore": 50.0, "riskLevel": "LOW"},
         "patternDetection": {},

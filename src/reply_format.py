@@ -106,11 +106,12 @@ def to_text(fragment: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Meeting / call summaries as bullet points
+# Meeting / call summaries: a short paragraph plus organized bullet points
 # ---------------------------------------------------------------------------
 
 _MAX_SUMMARY_POINTS = 15
 _MAX_POINT_CHARS = 500
+_MAX_TEXT_SUMMARY_CHARS = 2_000
 _LEADING_MARK = re.compile(r"^\s*(?:[-•*·▪●]+|\d{1,3}[.)])\s*")
 # A sentence ends at . ! or ? followed by space and a capital letter or quote - not
 # before a digit ("Sept. 16") and not after a title or common abbreviation ("Mr. Rahman").
@@ -125,12 +126,12 @@ def _point(text: str) -> str:
     return text if len(text) <= _MAX_POINT_CHARS else text[: _MAX_POINT_CHARS - 1].rstrip() + "…"
 
 
-def bullet_summary(value: object) -> str:
-    """A meeting or call summary as bullet points only, one `- ` line per point.
+def summary_points(value: object) -> list[str]:
+    """A meeting or call summary as a clean list of bullet points.
 
     `value` is the model's list of points; a plain string (an older-style
-    paragraph) is split into one point per line, or per sentence. Empty and
-    duplicate points are dropped. Returns "" when there is nothing to say."""
+    paragraph) is split into one point per line, or per sentence. Leading
+    dashes/numbers, empty and duplicate points are dropped; at most 15 points."""
     if isinstance(value, str):
         lines = [line for line in value.splitlines() if line.strip()]
         if len(lines) == 1:
@@ -147,4 +148,21 @@ def bullet_summary(value: object) -> str:
             points.append(point)
         if len(points) == _MAX_SUMMARY_POINTS:
             break
-    return "\n".join(f"- {point}" for point in points)
+    return points
+
+
+def structured_summary(text_summary: object, points: object) -> dict[str, object] | None:
+    """`{"text_summary": str, "bullet_point": [str, ...]}` for a call/meeting summary.
+
+    Either half fills in for the other when the model left one out: a missing
+    paragraph is the points joined into sentences, and missing points are the
+    paragraph split per sentence. Returns None when there is nothing to say."""
+    text = " ".join(_LEADING_MARK.sub("", text_summary).split()) if isinstance(text_summary, str) else ""
+    bullets = summary_points(points) or summary_points(text)
+    if not text and bullets:
+        text = " ".join(p if p[-1] in ".!?…" else p + "." for p in bullets)
+    if not text:
+        return None
+    if len(text) > _MAX_TEXT_SUMMARY_CHARS:
+        text = text[: _MAX_TEXT_SUMMARY_CHARS - 1].rstrip() + "…"
+    return {"text_summary": text, "bullet_point": bullets}

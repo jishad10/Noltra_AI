@@ -63,6 +63,9 @@ class GetContactInput(_Strict):
 
 class ListDealsInput(_Strict):
     provider: CrmProvider | None = Field(default=None, description="CRM to read; omit for every connected CRM")
+    open_only: bool = Field(default=True, description="Only open deals (default)")
+    not_updated_for_days: int | None = Field(default=None, ge=1, le=365, description="Only deals the CRM has not updated for this many days (stalled deals)")
+    past_close_only: bool = Field(default=False, description="Only open deals whose close date has passed")
     page: int = Field(default=1, ge=1)
     limit: int = Field(default=20, ge=1, le=100)
 
@@ -91,14 +94,18 @@ def build_tools() -> list[AgentTool]:
         return ToolResult(True, data, display_message="Loaded the contact's workspace.")
 
     def list_deals(args: dict, ctx: ToolContext) -> ToolResult:
-        data = user_get(ctx, "/api/v1/crm/records", {
-            "objectType": "deals",
+        # The pipeline the CRM sync stores (the same deals the attention monitor watches),
+        # with days since the CRM last changed each deal and whether its close date passed.
+        data = user_get(ctx, "/api/v1/crm/deals", {
             "provider": args.get("provider"),
+            "stageCategory": "OPEN" if args.get("open_only", True) else None,
+            "notUpdatedForDays": args.get("not_updated_for_days"),
+            "pastCloseOnly": "true" if args.get("past_close_only") else None,
             "page": args.get("page", 1),
             "limit": args.get("limit", 20),
         })
         total = _pagination(data).get("total", len(data.get("items", [])) if isinstance(data, dict) else 0)
-        return ToolResult(True, data, display_message=f"Found {total} deal(s) in the connected CRM.")
+        return ToolResult(True, data, display_message=f"Found {total} deal(s) in the synced CRM pipeline.")
 
     return [
         AgentTool("crm.create_contact", "Propose a new lead or customer contact (requires organizer approval).", "crm", CreateContactInput, proposal_only("Creating a contact")),

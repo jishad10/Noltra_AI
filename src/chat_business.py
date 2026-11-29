@@ -53,10 +53,11 @@ CALL_DETAILS = "get_call_or_meeting_details"
 PENDING_FOLLOW_UPS = "list_pending_follow_ups"
 CRM_RECORDS = "list_crm_records"
 ATTENTION = "get_attention_report"
+PIPELINE_DEALS = "list_pipeline_deals"
 SUPPORT_TICKETS = "list_support_tickets"
 BUSINESS_LOOKUP_TOOLS = frozenset({
     ROI_DASHBOARD, BUSINESS_OVERVIEW, TASK_OVERVIEW, TOP_PRIORITIES, AI_WORKFORCE, CRM_REVENUE,
-    RECENT_CALLS, CALL_DETAILS, PENDING_FOLLOW_UPS, CRM_RECORDS, ATTENTION, SUPPORT_TICKETS,
+    RECENT_CALLS, CALL_DETAILS, PENDING_FOLLOW_UPS, CRM_RECORDS, ATTENTION, SUPPORT_TICKETS, PIPELINE_DEALS,
 })
 
 # Plain-language progress labels for a streamed turn. Never arguments or results.
@@ -72,6 +73,7 @@ BUSINESS_LABELS = {
     PENDING_FOLLOW_UPS: "Checking open follow-ups",
     CRM_RECORDS: "Reviewing your CRM records",
     ATTENTION: "Checking what needs your attention",
+    PIPELINE_DEALS: "Reviewing your pipeline",
     SUPPORT_TICKETS: "Reviewing support tickets",
 }
 
@@ -263,6 +265,26 @@ BUSINESS_TOOL_SPECS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": PIPELINE_DEALS,
+            "description": (
+                "The organization's sales pipeline as synced from HubSpot/Salesforce: each deal's name, amount, currency, stage, "
+                "close date, owner, days since the CRM last updated it and whether an open deal is past its close date. "
+                "`not_updated_for_days` keeps only stalled deals; `past_close_only` only overdue ones. Read-only."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "open_only": {"type": "boolean", "description": "Default true"},
+                    "not_updated_for_days": {"type": "integer", "description": "1 to 365"},
+                    "past_close_only": {"type": "boolean"},
+                    "limit": {"type": "integer", "description": "1 to 100, default 25"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": SUPPORT_TICKETS,
             "description": (
                 "The organization's customer support tickets (problems customers reported), newest first: number, subject, priority, "
@@ -291,7 +313,8 @@ Business data (read-only, the organizer's own Noltra dashboards):
 - get_crm_revenue: CRM pipeline value and deal counts grouped by stage or by month, per currency.
 - list_recent_calls_and_meetings and get_call_or_meeting_details: the organizer's recorded calls and meetings with the AI analysis of each (summary, sentiment, customer health, objections, commitments, action items, and what was already proposed from it). "What happened on my last call" = list, then details of the first. "Create tasks from my last call" = read the details, then prepare one task per action item that has no proposal yet (action plus more_work), each with the call's commitments in its description.
 - list_pending_follow_ups: calls and meetings where a follow-up was promised and is still open. Use it for missed follow-ups and "who owes whom a response"; read the details of each to say who promised what.
-- list_crm_records: synced CRM records of one object type with their key fields and the CRM's last update date. "Which deals are at risk" = deals not updated for 30 days or more, or whose close date has passed while still open: list them with amount and stage, say that the signal is the CRM update date (calls and emails are not linked to deals), and recommend a specific follow-up for each.
+- list_pipeline_deals: the synced sales pipeline (deals with amount, stage, close date, days since the last CRM update, past-close flag). "Which deals are at risk", "what's stalled", "pipeline review" = call it (e.g. not_updated_for_days 14, then past_close_only), list each risky deal with amount and stage, say the signal is the CRM update date (calls and emails are not linked to deals), and recommend a specific follow-up for each.
+- list_crm_records: other synced CRM objects of one type (contacts, companies, tickets...) with key fields and the CRM's last update date.
 - When the organizer asks how things are going, for numbers, for a report, or for advice that depends on their results, read the data first and answer from it; do not ask whether they want you to look it up. Quote numbers as returned, with their currency and period; call estimates estimates; say when a value is UNAVAILABLE instead of treating it as zero; never add CRM revenue to money saved or sum different currencies. An ROI report has a one-line headline, the key numbers against the previous period, what drove them (categories, agents), the projection, and two or three concrete recommendations.
 - get_attention_report: Laura's own watch over the business - everything that needs attention now, already ranked urgent / important / can wait with the reason and next step. Use it first for "what should I focus on", "what needs my attention", "good morning", "anything I'm missing?", "what's falling behind?" and as the starting point of a daily brief; then go deeper with the other lookups where useful. Present it urgent first, name each item, and offer to prepare the work (tasks, follow-up emails, meetings) for the top ones.
 - list_support_tickets: customer support tickets and their status, for questions about customer problems, complaints or support workload.
@@ -419,6 +442,16 @@ async def execute_business_lookup(scope: Any, name: str, args: dict[str, Any]) -
             # model pass in Main Backend would only add latency and cost.
             body = await scope.client.user_get("/api/v1/chief-of-staff/attention", token, {"ai": "false"})
             return _dump(compact_attention(body))
+        if name == PIPELINE_DEALS:
+            days = args.get("not_updated_for_days")
+            params = {
+                "stageCategory": None if args.get("open_only") is False else "OPEN",
+                "notUpdatedForDays": _bounded(days, _STALE_DAYS) if isinstance(days, (int, float)) and not isinstance(days, bool) else None,
+                "pastCloseOnly": "true" if args.get("past_close_only") is True else None,
+                "limit": _bounded(args.get("limit"), _RECORDS_LIMIT),
+            }
+            body = await scope.client.user_get("/api/v1/crm/deals", token, params)
+            return _dump(compact_deals(body))
         if name == SUPPORT_TICKETS:
             priority = str(args.get("priority") or "").strip().upper()
             params = {
@@ -459,6 +492,19 @@ def compact_attention(body: Any) -> dict[str, Any]:
         "counts": _dict(source.get("counts")),
         "items": items,
         "rule": "Present urgent items first. These come from the organizer's live data; never add items that are not listed.",
+    }
+
+
+def compact_deals(body: Any) -> dict[str, Any]:
+    source = _dict(body)
+    deals = [
+        _pick(_dict(raw), ("name", "amount", "currency", "stage", "stageCategory", "closeDate", "ownerName", "daysSinceCrmUpdate", "pastCloseDate", "provider"))
+        for raw in _list(source.get("items"))
+    ]
+    return {
+        "deals": deals,
+        "total": _dict(source.get("pagination")).get("total", len(deals)),
+        "rule": "daysSinceCrmUpdate is the only activity signal for a deal. Never add amounts in different currencies.",
     }
 
 

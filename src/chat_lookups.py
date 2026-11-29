@@ -37,6 +37,8 @@ from zoneinfo import ZoneInfo
 from .action_payloads import clean_local_date, find_emails, human_date, human_time
 from .business_memory import RECALL_TOOL, RECALL_TOOL_SPEC, execute_recall
 from .chat_business import BUSINESS_LABELS, BUSINESS_LOOKUP_TOOLS, BUSINESS_TOOL_SPECS, execute_business_lookup
+from .delegation import DELEGATE_TOOL, DELEGATE_TOOL_SPEC
+from .knowledge import SEARCH_TOOL as KNOWLEDGE_TOOL, SEARCH_TOOL_SPEC as KNOWLEDGE_TOOL_SPEC, Embedder, knowledge_available, search_knowledge
 from .chat_crm import CRM_LOOKUP_TOOLS, CRM_TOOL_SPECS, CrmFacts, execute_crm_lookup
 from .backend_context import (
     BackendContextClient,
@@ -54,7 +56,7 @@ SEARCH_CUSTOMERS = "search_customers"
 GET_CUSTOMER = "get_customer_context"
 GET_AVAILABILITY = "get_calendar_availability"
 LIST_EVENTS = "list_calendar_events"
-LOOKUP_TOOLS = frozenset({SEARCH_CUSTOMERS, GET_CUSTOMER, GET_AVAILABILITY, LIST_EVENTS, RECALL_TOOL, *CRM_LOOKUP_TOOLS, *BUSINESS_LOOKUP_TOOLS})
+LOOKUP_TOOLS = frozenset({SEARCH_CUSTOMERS, GET_CUSTOMER, GET_AVAILABILITY, LIST_EVENTS, RECALL_TOOL, DELEGATE_TOOL, KNOWLEDGE_TOOL, *CRM_LOOKUP_TOOLS, *BUSINESS_LOOKUP_TOOLS})
 
 # Plain-language progress labels for a streamed turn. Never tool arguments or results.
 LOOKUP_LABELS = {
@@ -67,6 +69,8 @@ LOOKUP_LABELS = {
     "get_crm_fields": "Reading the CRM fields",
     "find_crm_records": "Finding the CRM record",
     RECALL_TOOL: "Checking business memory",
+    DELEGATE_TOOL: "Asking a specialist agent",
+    KNOWLEDGE_TOOL: "Searching your documents",
 }
 
 # Ids of questions this module asks. A pending draft carrying one of them is how
@@ -130,9 +134,11 @@ class LookupScope:
     # The organizer's own access token, verified to be theirs (chat_business.requester_token).
     # Only the business-data lookups use it; it is kept out of repr() and logs.
     access_token: str | None = field(default=None, repr=False)
+    # Runs a specialist agent on a brief (delegation.make_delegate); only with a token.
+    delegate: Any = field(default=None, repr=False, compare=False)
 
     @classmethod
-    def from_request(cls, request: dict[str, Any], client: Any, access_token: str | None = None) -> "LookupScope | None":
+    def from_request(cls, request: dict[str, Any], client: Any, access_token: str | None = None, delegate: Any = None) -> "LookupScope | None":
         requester = request.get("requester") if isinstance(request.get("requester"), dict) else {}
         user_id = requester.get("userId")
         if client is None or not getattr(client, "configured", True) or not isinstance(user_id, str) or not user_id:
@@ -144,12 +150,18 @@ class LookupScope:
             timezone=request["context"]["effectiveTimezone"],
             now=datetime.fromisoformat(request["context"]["currentTime"]),
             access_token=access_token or None,
+            delegate=delegate if access_token else None,
         )
 
     @property
     def business_data(self) -> bool:
         """Whether the organizer's dashboards can be read this turn."""
         return bool(self.access_token)
+
+    @property
+    def can_delegate(self) -> bool:
+        """Whether specialist agents can be asked this turn (they read as the organizer)."""
+        return bool(self.access_token) and self.delegate is not None
 
 
 def _local(instant: datetime, timezone: str) -> datetime:
@@ -234,7 +246,12 @@ LOOKUP_TOOL_SPECS: list[dict[str, Any]] = [
 def lookup_tool_specs(scope: LookupScope) -> list[dict[str, Any]]:
     """The lookups offered to the model this turn: CRM, calendar and memory always;
     the organizer's dashboards only when their verified token came with the turn."""
-    return [*LOOKUP_TOOL_SPECS, *(BUSINESS_TOOL_SPECS if scope.business_data else [])]
+    return [
+        *LOOKUP_TOOL_SPECS,
+        *([KNOWLEDGE_TOOL_SPEC] if knowledge_available() else []),
+        *(BUSINESS_TOOL_SPECS if scope.business_data else []),
+        *([DELEGATE_TOOL_SPEC] if scope.can_delegate else []),
+    ]
 
 
 class LookupSession:
@@ -262,6 +279,16 @@ class LookupSession:
             return await execute_crm_lookup(self.scope, name, args)
         if name in BUSINESS_LOOKUP_TOOLS:
             return await execute_business_lookup(self.scope, name, args)
+        if name == DELEGATE_TOOL:
+            if not self.scope.can_delegate:
+                return _dump({"error": "Specialist agents are not available in this conversation."})
+            return await self.scope.delegate(args)
+        if name == KNOWLEDGE_TOOL:
+            try:
+                return _dump(await search_knowledge(self.scope, Embedder(), args))
+            except Exception:  # never let a document search fail the organizer's turn
+                logger.warning("Knowledge search failed", exc_info=True)
+                return _dump({"error": "The knowledge base is unavailable right now. Say so; do not guess what the documents say."})
         try:
             if name == RECALL_TOOL:
                 return _dump(await execute_recall(self.scope, args))

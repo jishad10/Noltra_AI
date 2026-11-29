@@ -3,8 +3,10 @@
 The model identifies *what* was asked for; this module decides what is safe to
 send. In particular:
 
-- only CREATE_TASK and SCHEDULE_MEETING are proposed; email/CRM work stays in the
-  narrative summary unless it is a concrete to-do ("send the quotation");
+- four action kinds are proposed: CREATE_TASK, SCHEDULE_MEETING, UPDATE_CONTACT
+  (lead status / call note on a Noltra customer) and CREATE_SUPPORT_TICKET;
+- a customer id only ever comes from the KNOWN CUSTOMERS Main Backend matched to
+  the source (caller phone, meeting speakers) - never from the model's guess;
 - the model reports dates as local pieces (date, time, stated timezone) and the
   UTC instant is computed here, deterministically;
 - a date without a time, a missing platform, or a named invitee without an email
@@ -22,10 +24,17 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .action_payloads import (
+    CREATE_SUPPORT_TICKET,
     CREATE_TASK,
+    LEAD_STATUSES,
     SCHEDULE_MEETING,
+    TICKET_PRIORITIES,
+    UPDATE_CONTACT,
     DEPARTMENTS,
     PRIORITIES,
+    is_object_id,
+    sanitize_contact_update_payload,
+    sanitize_ticket_payload,
     clean_local_date,
     clean_local_time,
     human_date,
@@ -83,6 +92,8 @@ class _JobFacts:
     reference: datetime | None
     default_platform: str | None
     participant_emails: dict[str, str] = field(default_factory=dict)
+    # Noltra customers Main Backend matched to this source: id -> summary.
+    customers: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -213,14 +224,18 @@ def build_analysis_tool_spec() -> dict[str, Any]:
                 "properties": {
                     "actions": {
                         "type": "array",
-                        "description": "Distinct follow-up tasks and meetings that were requested or committed to. Empty when none.",
+                        "description": "Distinct follow-up actions: tasks, meetings, CRM updates for a known customer, and support tickets. Empty when none.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "action_type": {"type": "string", "enum": [CREATE_TASK, SCHEDULE_MEETING]},
+                                "action_type": {"type": "string", "enum": [CREATE_TASK, SCHEDULE_MEETING, UPDATE_CONTACT, CREATE_SUPPORT_TICKET]},
+                                "customer_id": {"type": "string", "description": "The id of the customer this action is about, copied from KNOWN CUSTOMERS. Omit when the customer is not in that list."},
+                                "lead_status": {"type": "string", "enum": list(LEAD_STATUSES), "description": "UPDATE_CONTACT only: the customer's new lead status, only when the conversation clearly moved it."},
+                                "ticket_priority": {"type": "string", "enum": list(TICKET_PRIORITIES), "description": "CREATE_SUPPORT_TICKET only."},
+                                "ticket_category": {"type": "string", "description": "CREATE_SUPPORT_TICKET only: a short category such as Billing, Technical, Delivery, Account."},
                                 "agent_type": {"type": "string", "enum": sorted(AGENT_TYPES), "description": "The business domain best suited to own this action."},
-                                "title": {"type": "string", "description": "Short actionable title, max 200 characters."},
-                                "details": {"type": "string", "description": "Task description, or meeting agenda. Only what the source supports."},
+                                "title": {"type": "string", "description": "Short actionable title, max 200 characters. For CREATE_SUPPORT_TICKET this is the ticket subject; for UPDATE_CONTACT a short label such as 'Update Acme after call'."},
+                                "details": {"type": "string", "description": "Task description, meeting agenda, the CRM note to log (UPDATE_CONTACT), or the problem description (CREATE_SUPPORT_TICKET). Only what the source supports."},
                                 "confidence": {"type": "number", "minimum": 0, "maximum": 1},
                                 "evidence": {"type": "array", "items": {"type": "string"}, "description": "Verbatim quotes from the source that justify this action."},
                                 "priority": {"type": "string", "enum": sorted(PRIORITIES), "description": "CREATE_TASK only."},
@@ -305,11 +320,27 @@ CHAT MESSAGE RULES
 {kind}. You never execute anything: every action you return is only a proposal
 that a human must approve.
 
-ACTIONS - exactly two kinds exist
+ACTIONS - exactly four kinds exist
 - CREATE_TASK: a concrete to-do someone must do ("send the quotation", "prepare the report").
 - SCHEDULE_MEETING: a meeting that should be scheduled.
-- Sending an email, updating a CRM, or similar: if it is a concrete to-do, return it as a
-  CREATE_TASK; otherwise mention it only in the summary. Never invent other action kinds.
+- UPDATE_CONTACT: keep the customer's record in Noltra's CRM current after this
+  conversation. Only for a customer in KNOWN CUSTOMERS (copy its id into customer_id).
+  `details` is the note to log on the customer (what was discussed, agreed, asked for and
+  promised, with figures and dates - 2 to 6 sentences); set `lead_status` only when the
+  conversation clearly moved the relationship (e.g. a proposal was requested -> PROPOSAL,
+  terms being negotiated -> NEGOTIATION, the customer said yes -> CLOSED_WON, they
+  declined -> CLOSED_LOST). Propose at most one UPDATE_CONTACT per customer, and only when
+  the conversation contains something worth recording.
+- CREATE_SUPPORT_TICKET: a customer reported a problem, complaint, defect, billing error
+  or service issue that someone must resolve. `title` is the ticket subject, `details`
+  the problem as the customer described it (what, since when, impact, what they want),
+  plus ticket_priority (URGENT only for an outage, a blocked customer or a stated legal /
+  financial risk) and ticket_category. Set customer_id when the customer is in KNOWN
+  CUSTOMERS. A follow-up the business owes is a CREATE_TASK, not a ticket.
+- Sending an email or similar: if it is a concrete to-do, return it as a CREATE_TASK;
+  otherwise mention it only in the summary. Never invent other action kinds.
+- customer_id on any action: only an id from KNOWN CUSTOMERS, when the action is about
+  that customer. Never invent or alter an id.
 - One action per distinct request. Return an empty list when nothing actionable was asked.
 - Never assign a person or invent user ids.
 {message_rules}
@@ -369,6 +400,10 @@ def _user_message(job: dict[str, Any], facts: _JobFacts, text: str) -> str:
     for key in ("organization", "requester"):
         if isinstance(context.get(key), dict):
             header.append(f"{key.capitalize()}: {json.dumps(_strip_private(context[key]), ensure_ascii=False, default=str)[:2_000]}")
+    if facts.customers:
+        header.append("KNOWN CUSTOMERS (Noltra CRM records matched to this source; the only valid customer_id values):\n" + json.dumps(list(facts.customers.values()), ensure_ascii=False))
+    else:
+        header.append("KNOWN CUSTOMERS: none matched - do not propose UPDATE_CONTACT and omit customer_id.")
     return "\n".join(header) + f"\n\nSOURCE:\n{text}"
 
 
@@ -401,6 +436,13 @@ def _job_facts(job: dict[str, Any]) -> _JobFacts:
         for p in meeting.get("participants") or []
         if isinstance(p, dict) and isinstance(p.get("name"), str) and is_email(p.get("email"))
     }
+    customers: dict[str, dict[str, Any]] = {}
+    for raw in context.get("customers") if isinstance(context.get("customers"), list) else []:
+        if isinstance(raw, dict) and is_object_id(raw.get("id")) and isinstance(raw.get("name"), str):
+            summary = {k: raw[k] for k in ("id", "name", "company", "email", "leadStatus") if isinstance(raw.get(k), str) and raw[k].strip()}
+            customers[raw["id"].strip()] = summary
+        if len(customers) == 10:
+            break
     source_type = job["source"]["type"]
     return _JobFacts(
         organization_id=job["organizationId"],
@@ -409,6 +451,7 @@ def _job_facts(job: dict[str, Any]) -> _JobFacts:
         reference=parse_instant(context.get("occurredAt")) or parse_instant(job.get("generatedAt")),
         default_platform=_SOURCE_PLATFORM.get(source_type) or normalize_platform(meeting.get("platform")),
         participant_emails=participant_emails,
+        customers=customers,
     )
 
 
@@ -510,29 +553,74 @@ def _confidence(value: Any, default: float) -> float:
     return max(0.0, min(1.0, number)) if number == number else default
 
 
+def _known_customer(raw: dict[str, Any], facts: _JobFacts) -> str | None:
+    """`customer_id` only when it is one of the customers Main Backend matched."""
+    value = raw.get("customer_id")
+    return value.strip() if isinstance(value, str) and value.strip() in facts.customers else None
+
+
+def _contact_update_action(raw: dict[str, Any], facts: _JobFacts) -> dict[str, Any] | None:
+    customer_id = _known_customer(raw, facts)
+    if customer_id is None:
+        return None
+    payload = sanitize_contact_update_payload({"customerId": customer_id, "leadStatus": raw.get("lead_status"), "note": raw.get("details")})
+    if payload.get("leadStatus") and payload["leadStatus"] == facts.customers[customer_id].get("leadStatus"):
+        del payload["leadStatus"]  # already the customer's status: nothing to change
+    if not payload.get("leadStatus") and not payload.get("note"):
+        return None
+    return payload
+
+
+def _ticket_action(raw: dict[str, Any], facts: _JobFacts) -> dict[str, Any] | None:
+    payload = sanitize_ticket_payload(
+        {
+            "subject": raw.get("title"),
+            "description": raw.get("details") or raw.get("title"),
+            "category": raw.get("ticket_category"),
+            "priority": raw.get("ticket_priority") or "MEDIUM",
+            "customerId": _known_customer(raw, facts),
+        }
+    )
+    return payload if payload.get("subject") and payload.get("description") else None
+
+
+_ACTION_KIND = {CREATE_TASK: "task", SCHEDULE_MEETING: "meeting", UPDATE_CONTACT: "crm-update", CREATE_SUPPORT_TICKET: "ticket"}
+
+
 def build_actions(args: dict[str, Any], facts: _JobFacts, catalog: AgentCatalogStore) -> list[dict[str, Any]]:
     actions: list[dict[str, Any]] = []
-    counters = {CREATE_TASK: 0, SCHEDULE_MEETING: 0}
+    counters = {action_type: 0 for action_type in _ACTION_KIND}
     seen: set[tuple[str, str]] = set()
     for raw in (args.get("actions") or [])[:_MAX_ACTIONS]:
         if not isinstance(raw, dict) or raw.get("action_type") not in counters:
             continue
         action_type = raw["action_type"]
+        questions: list[dict[str, Any]] = []
         if action_type == SCHEDULE_MEETING:
             payload, questions = _meeting_action(raw, facts)
+            label = payload.get("title")
+        elif action_type == UPDATE_CONTACT:
+            payload = _contact_update_action(raw, facts) or {}
+            label = payload.get("customerId")  # one CRM update per customer
+        elif action_type == CREATE_SUPPORT_TICKET:
+            payload = _ticket_action(raw, facts) or {}
+            label = payload.get("subject")
         else:
             payload, questions = _task_action(raw, facts)
-        if not payload.get("title"):
+            label = payload.get("title")
+        if not label:
             continue
-        identity = (action_type, payload["title"].lower())
+        if action_type in (CREATE_TASK, SCHEDULE_MEETING) and (customer_id := _known_customer(raw, facts)):
+            payload["customerId"] = customer_id
+        identity = (action_type, label.lower())
         if identity in seen:
             continue
-        agent = catalog.select_agent(facts.organization_id, raw.get("agent_type"))
+        agent = catalog.select_agent(facts.organization_id, raw.get("agent_type") or ("SUPPORT" if action_type == CREATE_SUPPORT_TICKET else "SALES" if action_type == UPDATE_CONTACT else None))
         if agent is None:
             continue
         seen.add(identity)
         counters[action_type] += 1
-        kind = "meeting" if action_type == SCHEDULE_MEETING else "task"
+        kind = _ACTION_KIND[action_type]
         actions.append(
             {
                 "actionId": f"{kind}-{counters[action_type]:03d}",

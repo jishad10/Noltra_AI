@@ -204,7 +204,8 @@ class AISourceRef(BaseModel):
 
 
 AgentCategory = Literal["SALES", "OPERATIONS", "SUPPORT", "MARKETING", "STRATEGY", "CHIEF_OF_STAFF", "DESIGN", "CUSTOM"]
-ActionType = Literal["CREATE_TASK", "SCHEDULE_MEETING"]
+# UPDATE_CONTACT: lead status / AI note on a Noltra customer; CREATE_SUPPORT_TICKET: a customer issue.
+ActionType = Literal["CREATE_TASK", "SCHEDULE_MEETING", "UPDATE_CONTACT", "CREATE_SUPPORT_TICKET"]
 
 
 class ActionAgentRef(BaseModel):

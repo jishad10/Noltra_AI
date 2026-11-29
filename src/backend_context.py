@@ -103,6 +103,38 @@ class BackendContextClient:
             raise BackendContextError(response.status_code, "Main Backend returned an unexpected body.")
         return body
 
+    async def search_knowledge(
+        self,
+        organization_id: str,
+        requester_user_id: str,
+        embedding: list[float],
+        embedding_model: str,
+        limit: int = 5,
+    ) -> dict[str, Any]:
+        """Rank the organization's knowledge-base chunks against `embedding`
+        (cosine similarity, done by Main Backend over the vectors it stores)."""
+        if not self._secret:
+            raise BackendContextError(None, "The AI service secret is not configured.")
+        url = f"{self._base_url}{_PREFIX}/{quote(organization_id, safe='')}/knowledge/search"
+        headers = {"Accept": "application/json", "Content-Type": "application/json", "x-ai-actions-secret": self._secret}
+        body = {"requesterUserId": requester_user_id, "embedding": embedding, "embeddingModel": embedding_model, "limit": _clamp(limit, 1, 20)}
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as client:
+                response = await client.post(url, json=body, headers=headers)
+        except httpx.HTTPError as exc:
+            logger.warning("Main Backend knowledge search unreachable: error=%s", type(exc).__name__)
+            raise BackendContextError(None, "Main Backend could not be reached.") from exc
+        if response.status_code >= 400:
+            logger.warning("Main Backend knowledge search failed: status=%s", response.status_code)
+            raise BackendContextError(response.status_code, f"Main Backend lookup failed ({response.status_code}).")
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise BackendContextError(response.status_code, "Main Backend returned a non-JSON body.") from exc
+        if isinstance(payload, dict) and isinstance(payload.get("data"), dict) and "success" in payload:
+            payload = payload["data"]
+        return payload if isinstance(payload, dict) else {}
+
     async def user_get(self, path: str, access_token: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """One of Main Backend's organizer-facing routes (`path` starts with
         `/api/v1/`), read as the organizer: Main Backend checks their access token,

@@ -190,6 +190,8 @@ class _Turn:
         # The organizer's verified token (if Main Backend forwarded one): only the
         # business-data lookups use it. Not stored, not logged, not fingerprinted.
         self.access_token = access_token
+        # The specialist agents Laura may delegate to (only with the organizer's token).
+        self.agent_runner: Any = None
         self.attachments = attachments
         self.key = f"{payload.organization_id}:{payload.idempotency_key}"
         self.fingerprint = chat_fingerprint(self.request, fingerprints)
@@ -236,6 +238,7 @@ class _Turn:
                     attachments=self.attachments,
                     on_event=on_event,
                     access_token=self.access_token,
+                    agent_runner=self.agent_runner,
                 )
                 AiChatTurnResponse.model_validate(response)
             except ChatTurnError:
@@ -418,6 +421,7 @@ async def chat_turn(
     payload, attachments, fingerprints = await _read_turn(request)
     turn = _Turn(payload, attachments, fingerprints, store)
     turn.access_token = requester_token(turn.request, request.headers.get("authorization"))
+    turn.agent_runner = getattr(getattr(request.app.state, "noltra", None), "runner", None)
     first_claim = await turn.claim()  # a 409 is a JSON error, before any stream starts
 
     if "text/event-stream" in request.headers.get("accept", "").lower():

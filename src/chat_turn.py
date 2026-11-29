@@ -51,6 +51,8 @@ from .attachments import user_content
 from .reply_format import to_text
 from .business_memory import MEMORY_RULES, REMEMBER_FIELD, proposed_memories, recall_for_turn, render_memories
 from .chat_business import BUSINESS_RULES, NO_BUSINESS_RULE
+from .delegation import DELEGATION_RULES, make_delegate
+from .knowledge import KNOWLEDGE_RULES, knowledge_available
 from .chat_crm import CRM_KIND, assemble_crm_update, object_of, prefetch_crm, provider_of, sanitize_crm_payload
 from .chat_lookups import (
     LOOKUP_LABELS,
@@ -418,14 +420,22 @@ def _system_prompt(
     lookups: bool = False,
     memories: list[dict[str, Any]] | None = None,
     business: bool = False,
+    delegation: bool = False,
 ) -> str:
     """`lookups`: CRM, calendar and memory lookups are available; `business`: the
-    organizer's dashboards too (their verified token came with the turn)."""
+    organizer's dashboards too (their verified token came with the turn);
+    `delegation`: specialist agents can be asked."""
     agent = request["conversation"]["selectedAgent"]
     timezone = request["context"]["effectiveTimezone"]
     local_now = datetime.fromisoformat(request["context"]["currentTime"]).astimezone(ZoneInfo(timezone))
     if lookups:
-        lookup_rules = _LOOKUP_RULES + (BUSINESS_RULES if business else NO_BUSINESS_RULE) + MEMORY_RULES
+        lookup_rules = (
+            _LOOKUP_RULES
+            + (KNOWLEDGE_RULES if knowledge_available() else "")
+            + (BUSINESS_RULES if business else NO_BUSINESS_RULE)
+            + (DELEGATION_RULES if delegation else "")
+            + MEMORY_RULES
+        )
     else:
         lookup_rules = _NO_LOOKUP_RULE + NO_BUSINESS_RULE
     return SYSTEM_PROMPT.format(
@@ -706,6 +716,8 @@ async def _model_turn(
     page = request["historyPage"]
     can_load = history_loader is not None and bool(page.get("hasOlder") and page.get("olderMessagesPath"))
     session = LookupSession(scope) if scope is not None else None
+    if scope is not None and scope.delegate is not None:
+        scope.delegate.deadline = deadline  # specialists must finish inside this turn
     lookup_rounds = max(0, settings.chat_max_lookup_rounds) if session is not None else 0
     submit_tool = build_submit_tool(list(drafts), lookups=session is not None)
     older: list[dict[str, Any]] = []
@@ -729,6 +741,7 @@ async def _model_turn(
                 request, drafts, can_load,
                 lookups=session is not None, memories=memories,
                 business=session is not None and session.scope.business_data,
+                delegation=session is not None and session.scope.can_delegate,
             ),
             messages=conversation_messages(request, older, attachments) + lookup_messages,
             tools=tools,
@@ -1462,6 +1475,8 @@ def _assemble(
             notes.append(_not_found_note(missing, linked=True))
     if settings.chat_emit_customer_id and (customer_id := _customer_id(outcome, draft)):
         payload["customerId"] = customer_id
+    elif not settings.chat_emit_customer_id:
+        payload.pop("customerId", None)  # an older Main Backend rejects the field
 
     if questions:
         result = {"type": "CLARIFICATION", "draft": {"id": draft_id, "kind": kind, "payload": payload}, "questions": questions}
@@ -1573,6 +1588,7 @@ async def run_chat_turn(
     attachments: tuple[Attachment, ...] = (),
     on_event: EventSink | None = None,
     access_token: str | None = None,
+    agent_runner: Any = None,
 ) -> dict[str, Any]:
     """`request` is the validated camelCase request body; returns the raw response body.
 
@@ -1587,7 +1603,13 @@ async def run_chat_turn(
     request = {**request, "recentMessages": _as_text(request.get("recentMessages") or [])}
     progress = _Progress(request, on_event or ignore_events, live=on_event is not None)
     drafts = latest_drafts(request.get("pendingDrafts") or [])
-    scope = LookupScope.from_request(request, context_client, access_token=access_token)
+    requester_id = (request.get("requester") or {}).get("userId") if isinstance(request.get("requester"), dict) else None
+    delegate = (
+        make_delegate(agent_runner, request["organizationId"], requester_id, access_token, str(request.get("turnId") or "chat"))
+        if agent_runner is not None and access_token and isinstance(requester_id, str)
+        else None
+    )
+    scope = LookupScope.from_request(request, context_client, access_token=access_token, delegate=delegate)
     await progress.emit("planning", "Reading your message")
     if attachments:
         await progress.emit("planning", f"Reading {len(attachments)} attached file{'s' if len(attachments) != 1 else ''}")

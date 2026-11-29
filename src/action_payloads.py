@@ -1,4 +1,5 @@
-"""Whitelisted CREATE_TASK / SCHEDULE_MEETING payloads (integration contract §7).
+"""Whitelisted action payloads (integration contract §7): CREATE_TASK,
+SCHEDULE_MEETING, UPDATE_CONTACT (Noltra's own CRM) and CREATE_SUPPORT_TICKET.
 
 Main Backend validates every proposal payload against an exact field whitelist, so
 anything this service sends - from the analyzer, from a refinement, or echoed back
@@ -15,24 +16,41 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CREATE_TASK = "CREATE_TASK"
 SCHEDULE_MEETING = "SCHEDULE_MEETING"
-ACTION_TYPES = (CREATE_TASK, SCHEDULE_MEETING)
+UPDATE_CONTACT = "UPDATE_CONTACT"
+CREATE_SUPPORT_TICKET = "CREATE_SUPPORT_TICKET"
+ACTION_TYPES = (CREATE_TASK, SCHEDULE_MEETING, UPDATE_CONTACT, CREATE_SUPPORT_TICKET)
 
 TASK_FIELDS = (
     "title", "description", "assignedToUserId", "department", "priority", "dueDate",
     "estimatedDurationMinutes", "stakeholderIds", "dependencies", "requiredAttachments",
-    "reminder", "subtasks", "tags",
+    "reminder", "subtasks", "tags", "customerId",
 )
 MEETING_FIELDS = (
     "platform", "title", "agenda", "startsAt", "durationMinutes", "timezone", "invitees",
-    "reminderMinutesBeforeStart", "sendBot", "botName",
+    "reminderMinutesBeforeStart", "sendBot", "botName", "customerId",
 )
-FIELDS_BY_ACTION = {CREATE_TASK: TASK_FIELDS, SCHEDULE_MEETING: MEETING_FIELDS}
-REQUIRED_FIELDS = {CREATE_TASK: ("title",), SCHEDULE_MEETING: ("platform", "title", "startsAt", "timezone")}
+CONTACT_UPDATE_FIELDS = ("customerId", "leadStatus", "note")
+TICKET_FIELDS = ("subject", "description", "category", "priority", "customerId")
+FIELDS_BY_ACTION = {
+    CREATE_TASK: TASK_FIELDS,
+    SCHEDULE_MEETING: MEETING_FIELDS,
+    UPDATE_CONTACT: CONTACT_UPDATE_FIELDS,
+    CREATE_SUPPORT_TICKET: TICKET_FIELDS,
+}
+REQUIRED_FIELDS = {
+    CREATE_TASK: ("title",),
+    SCHEDULE_MEETING: ("platform", "title", "startsAt", "timezone"),
+    UPDATE_CONTACT: (),  # its customerId only ever comes from Main Backend's match
+    CREATE_SUPPORT_TICKET: ("subject", "description"),
+}
 DATETIME_FIELDS = frozenset({"startsAt", "dueDate"})
 
 PRIORITIES = frozenset({"LOW", "MEDIUM", "HIGH"})
 DEPARTMENTS = frozenset({"SALES", "FINANCE", "OPERATIONS", "SUPPORT", "DESIGN", "MARKETING", "OTHER"})
 PLATFORMS = frozenset({"ZOOM", "GOOGLE_MEET"})
+# Main Backend's CustomerLeadStatus and SupportTicketPriority enums.
+LEAD_STATUSES = ("NEW", "CONTACTED", "QUALIFIED", "PROPOSAL", "HOT_LEAD", "NEGOTIATION", "CLOSED_WON", "CLOSED_LOST")
+TICKET_PRIORITIES = ("LOW", "MEDIUM", "HIGH", "URGENT")
 
 _STRICT_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s.]+(\.[^@\s.]+)+$")
@@ -189,6 +207,15 @@ def _titled_items(values: Any, key: str, *, with_due_date: bool = False) -> list
 # ---------------------------------------------------------------------------
 
 
+def is_object_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(_OBJECT_ID_RE.match(value.strip()))
+
+
+def _customer_id(raw: dict[str, Any], payload: dict[str, Any]) -> None:
+    if is_object_id(raw.get("customerId")):
+        payload["customerId"] = raw["customerId"].strip()
+
+
 def sanitize_task_payload(raw: Any) -> dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
     payload: dict[str, Any] = {}
@@ -224,6 +251,7 @@ def sanitize_task_payload(raw: Any) -> dict[str, Any]:
         payload["subtasks"] = subtasks
     if tags := _unique_strings(raw.get("tags"), max_items=50, max_length=50):
         payload["tags"] = tags
+    _customer_id(raw, payload)
     return payload
 
 
@@ -250,11 +278,51 @@ def sanitize_meeting_payload(raw: Any) -> dict[str, Any]:
         payload["sendBot"] = raw["sendBot"]
     if bot_name := _text(raw.get("botName"), 100):
         payload["botName"] = bot_name
+    _customer_id(raw, payload)
     return payload
 
 
+def sanitize_contact_update_payload(raw: Any) -> dict[str, Any]:
+    """UPDATE_CONTACT: a Noltra contact id plus a lead status and/or a note."""
+    raw = raw if isinstance(raw, dict) else {}
+    payload: dict[str, Any] = {}
+    _customer_id(raw, payload)
+    status = raw.get("leadStatus").strip().upper() if isinstance(raw.get("leadStatus"), str) else None
+    if status in LEAD_STATUSES:
+        payload["leadStatus"] = status
+    if note := _text(raw.get("note"), 10_000):
+        payload["note"] = note
+    return payload
+
+
+def sanitize_ticket_payload(raw: Any) -> dict[str, Any]:
+    """CREATE_SUPPORT_TICKET: subject 3-200 chars, description up to 10,000."""
+    raw = raw if isinstance(raw, dict) else {}
+    payload: dict[str, Any] = {}
+    subject = _text(raw.get("subject"), 200)
+    if subject and len(subject) >= 3:
+        payload["subject"] = subject
+    if description := _text(raw.get("description"), 10_000):
+        payload["description"] = description
+    if category := _text(raw.get("category"), 100):
+        payload["category"] = category
+    priority = raw.get("priority").strip().upper() if isinstance(raw.get("priority"), str) else None
+    if priority in TICKET_PRIORITIES:
+        payload["priority"] = priority
+    _customer_id(raw, payload)
+    return payload
+
+
+_SANITIZERS = {
+    CREATE_TASK: sanitize_task_payload,
+    SCHEDULE_MEETING: sanitize_meeting_payload,
+    UPDATE_CONTACT: sanitize_contact_update_payload,
+    CREATE_SUPPORT_TICKET: sanitize_ticket_payload,
+}
+
+
 def sanitize_payload(action_type: str, raw: Any) -> dict[str, Any]:
-    return sanitize_meeting_payload(raw) if action_type == SCHEDULE_MEETING else sanitize_task_payload(raw)
+    return _SANITIZERS.get(action_type, sanitize_task_payload)(raw)
 
 
 def field_is_satisfied(field: str, payload: dict[str, Any]) -> bool:
@@ -269,7 +337,10 @@ def field_is_satisfied(field: str, payload: dict[str, Any]) -> bool:
 
 
 def missing_required_fields(action_type: str, payload: dict[str, Any]) -> list[str]:
-    return [field for field in REQUIRED_FIELDS.get(action_type, ()) if not field_is_satisfied(field, payload)]
+    missing = [field for field in REQUIRED_FIELDS.get(action_type, ()) if not field_is_satisfied(field, payload)]
+    if action_type == UPDATE_CONTACT and not payload.get("leadStatus") and not payload.get("note"):
+        missing.append("note")
+    return missing
 
 
 def human_date(local_date: str) -> str:

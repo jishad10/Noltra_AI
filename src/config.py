@@ -12,6 +12,10 @@ class Settings(BaseSettings):
 
     openai_api_key: str | None = None
     openai_model: str = "gpt-4o"
+    # Knowledge base embeddings. Main Backend stores the vectors and ranks them,
+    # so the dimension is kept small; changing either value needs a re-ingest.
+    knowledge_embedding_model: str = "text-embedding-3-small"
+    knowledge_embedding_dimensions: int = 256
     max_tool_calls_per_agent_run: int = 6
     briefing_lookback_hours: int = 24
 

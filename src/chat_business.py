@@ -52,9 +52,11 @@ RECENT_CALLS = "list_recent_calls_and_meetings"
 CALL_DETAILS = "get_call_or_meeting_details"
 PENDING_FOLLOW_UPS = "list_pending_follow_ups"
 CRM_RECORDS = "list_crm_records"
+ATTENTION = "get_attention_report"
+SUPPORT_TICKETS = "list_support_tickets"
 BUSINESS_LOOKUP_TOOLS = frozenset({
     ROI_DASHBOARD, BUSINESS_OVERVIEW, TASK_OVERVIEW, TOP_PRIORITIES, AI_WORKFORCE, CRM_REVENUE,
-    RECENT_CALLS, CALL_DETAILS, PENDING_FOLLOW_UPS, CRM_RECORDS,
+    RECENT_CALLS, CALL_DETAILS, PENDING_FOLLOW_UPS, CRM_RECORDS, ATTENTION, SUPPORT_TICKETS,
 })
 
 # Plain-language progress labels for a streamed turn. Never arguments or results.
@@ -69,11 +71,16 @@ BUSINESS_LABELS = {
     CALL_DETAILS: "Reading the call notes",
     PENDING_FOLLOW_UPS: "Checking open follow-ups",
     CRM_RECORDS: "Reviewing your CRM records",
+    ATTENTION: "Checking what needs your attention",
+    SUPPORT_TICKETS: "Reviewing support tickets",
 }
 
 SOURCE_TYPES = ("CALL_TRANSCRIPT", "CALL_AUDIO", "GOOGLE_MEET", "ZOOM_MEETING", "USER_MESSAGE")
 _RECENT_LIMIT = (1, 50, 10)
 _RECORDS_LIMIT = (1, 100, 25)
+_TICKETS_LIMIT = (1, 100, 20)
+_MAX_ATTENTION_ITEMS = 15
+TICKET_PRIORITIES = ("LOW", "MEDIUM", "HIGH", "URGENT")
 _STALE_DAYS = (1, 365, 30)
 _MAX_SEGMENTS = 12
 _MAX_ACTIONS = 20
@@ -240,6 +247,37 @@ BUSINESS_TOOL_SPECS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": ATTENTION,
+            "description": (
+                "What needs the organizer's attention right now, ranked URGENT / IMPORTANT / CAN_WAIT: overdue and due-soon tasks, "
+                "follow-ups promised on calls and meetings that are still open, customers stuck in proposal or negotiation, CRM deals "
+                "that went quiet or passed their close date, AI proposals waiting for approval, open support tickets and upcoming "
+                "meetings - each with why it matters and the next step. Read-only."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": SUPPORT_TICKETS,
+            "description": (
+                "The organization's customer support tickets (problems customers reported), newest first: number, subject, priority, "
+                "status, customer and age. Read-only."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "open_only": {"type": "boolean", "description": "Default true: only tickets that still need action"},
+                    "priority": {"type": "string", "enum": list(TICKET_PRIORITIES)},
+                    "limit": {"type": "integer", "description": "1 to 100, default 20"},
+                },
+            },
+        },
+    },
 ]
 
 BUSINESS_RULES = """
@@ -255,6 +293,8 @@ Business data (read-only, the organizer's own Noltra dashboards):
 - list_pending_follow_ups: calls and meetings where a follow-up was promised and is still open. Use it for missed follow-ups and "who owes whom a response"; read the details of each to say who promised what.
 - list_crm_records: synced CRM records of one object type with their key fields and the CRM's last update date. "Which deals are at risk" = deals not updated for 30 days or more, or whose close date has passed while still open: list them with amount and stage, say that the signal is the CRM update date (calls and emails are not linked to deals), and recommend a specific follow-up for each.
 - When the organizer asks how things are going, for numbers, for a report, or for advice that depends on their results, read the data first and answer from it; do not ask whether they want you to look it up. Quote numbers as returned, with their currency and period; call estimates estimates; say when a value is UNAVAILABLE instead of treating it as zero; never add CRM revenue to money saved or sum different currencies. An ROI report has a one-line headline, the key numbers against the previous period, what drove them (categories, agents), the projection, and two or three concrete recommendations.
+- get_attention_report: Laura's own watch over the business - everything that needs attention now, already ranked urgent / important / can wait with the reason and next step. Use it first for "what should I focus on", "what needs my attention", "good morning", "anything I'm missing?", "what's falling behind?" and as the starting point of a daily brief; then go deeper with the other lookups where useful. Present it urgent first, name each item, and offer to prepare the work (tasks, follow-up emails, meetings) for the top ones.
+- list_support_tickets: customer support tickets and their status, for questions about customer problems, complaints or support workload.
 - If a lookup says the data is unavailable or not permitted, tell the organizer plainly and do not guess any numbers."""
 
 NO_BUSINESS_RULE = """
@@ -374,6 +414,20 @@ async def execute_business_lookup(scope: Any, name: str, args: dict[str, Any]) -
             }
             body = await scope.client.user_get("/api/v1/crm/records", token, params)
             return _dump(compact_records(body, scope.now, object_type, params["updatedTo"]))
+        if name == ATTENTION:
+            # Rule-based ranking: the chat model words the items itself, so a second
+            # model pass in Main Backend would only add latency and cost.
+            body = await scope.client.user_get("/api/v1/chief-of-staff/attention", token, {"ai": "false"})
+            return _dump(compact_attention(body))
+        if name == SUPPORT_TICKETS:
+            priority = str(args.get("priority") or "").strip().upper()
+            params = {
+                "openOnly": "false" if args.get("open_only") is False else "true",
+                "priority": priority if priority in TICKET_PRIORITIES else None,
+                "limit": _bounded(args.get("limit"), _TICKETS_LIMIT),
+            }
+            body = await scope.client.user_get("/api/v1/customer-support/tickets", token, params)
+            return _dump(compact_tickets(body, scope.now))
     except BackendContextError as exc:
         if exc.status == 401:
             return _dump({"error": "The organizer's session has expired, so their dashboards can't be read right now. Ask them to sign in again. Do not guess any numbers."})
@@ -390,6 +444,36 @@ async def execute_business_lookup(scope: Any, name: str, args: dict[str, Any]) -
 
 def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
+
+
+def compact_attention(body: Any) -> dict[str, Any]:
+    source = _dict(body)
+    items = []
+    for raw in _list(source.get("items"))[:_MAX_ATTENTION_ITEMS]:
+        item = _dict(raw)
+        if not item.get("headline"):
+            continue
+        items.append({k: item[k] for k in ("urgency", "kind", "headline", "why", "recommendedAction") if item.get(k)})
+    return {
+        "summary": source.get("summary"),
+        "counts": _dict(source.get("counts")),
+        "items": items,
+        "rule": "Present urgent items first. These come from the organizer's live data; never add items that are not listed.",
+    }
+
+
+def compact_tickets(body: Any, now: datetime) -> dict[str, Any]:
+    source = _dict(body)
+    tickets = []
+    for raw in _list(source.get("items")):
+        ticket = _dict(raw)
+        tickets.append({
+            **_pick(ticket, ("ticketNumber", "subject", "priority", "status", "category", "channel")),
+            "openedDaysAgo": _days_since(ticket.get("createdAt"), now),
+            "hasCustomer": bool(ticket.get("customerId")),
+            "assigned": bool(ticket.get("assignedToUserId")),
+        })
+    return {"tickets": tickets, "total": _dict(source.get("pagination")).get("total", len(tickets))}
 
 
 def _list(value: Any) -> list[Any]:

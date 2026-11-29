@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from src.agent_catalog import AgentCatalogError, fetch_and_reconcile
 from src.config import settings
 
-from .routers import agents, ai_chat, ai_jobs, executive_briefing, health, memory, recordings, tools
+from .routers import agents, ai_chat, ai_jobs, attention, executive_briefing, health, knowledge, memory, recordings, tools
 from .state import build_app_state
 
 logger = logging.getLogger(__name__)
@@ -85,6 +85,8 @@ app.include_router(memory.router)
 app.include_router(recordings.router)
 app.include_router(ai_jobs.router)
 app.include_router(executive_briefing.router)
+app.include_router(attention.router)
+app.include_router(knowledge.router)
 app.include_router(ai_chat.router)
 ai_chat.publish_request_schema(app)
 

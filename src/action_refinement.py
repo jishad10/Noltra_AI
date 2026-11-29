@@ -212,7 +212,7 @@ async def refine_action(
         asked = {q["field"] for q in unresolved}
         updates = args.get("payload_updates") if isinstance(args.get("payload_updates"), dict) else {}
         for key, value in updates.items():
-            if key not in asked or key not in allowed_fields or key in DATETIME_FIELDS or value is None:
+            if key not in asked or key not in allowed_fields or key in DATETIME_FIELDS or key == "customerId" or value is None:
                 continue  # never overwrite a field nobody asked about
             if key == "invitees":
                 added = [e for e in normalize_emails(value if isinstance(value, list) else [value]) if e not in payload.get("invitees", [])]

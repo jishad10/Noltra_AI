@@ -16,4 +16,8 @@ data/
 *.pem
 node_modules
 
-config.bat
+
+# env files (secrets) - restored after malware removed the rule
+.env
+.env.*
+!.env.example
